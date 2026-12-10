@@ -47,7 +47,7 @@ HF_JOB_SECRET_FLAG := $(if $(HF_DATASET_REPO),-s HF_TOKEN,)
 HF_JOB_PUSH_FLAG := $(if $(HF_DATASET_REPO),--push-dataset-repo $(HF_DATASET_REPO),)
 HF_EFFECTIVE_REPO := $(if $(HF_REPO_URL),$(HF_REPO_URL),https://github.com/<your-org>/project-majo.git)
 
-HF_GPU_INNER_CMD = (command -v git >/dev/null 2>&1 || (apt-get update -qq && apt-get install -y -qq git)) && \
+HF_GPU_INNER_CMD = ((command -v git >/dev/null 2>&1 && command -v gcc >/dev/null 2>&1) || (apt-get update -qq && apt-get install -y -qq git build-essential)) && \
 	git clone --depth 1 $(HF_EFFECTIVE_REPO) /tmp/majo && \
 	cd /tmp/majo && \
 	pip install --no-cache-dir -e '.[gpu]' && \
