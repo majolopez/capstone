@@ -1,0 +1,58 @@
+seed: 42
+n_conv_folds: 5
+n_inner_folds: 5
+n_bootstrap: 1000
+input_mode: "with_context"
+
+tasks:
+  - revealing_answer
+  - providing_guidance
+
+regimes:
+  - unseen_conversations
+  - lofo_tutor_families
+
+methods:
+  - tfidf
+  - embeddings
+  - llm_judge
+
+dataset:
+  mrbench_url: "https://raw.githubusercontent.com/kaushal0494/UnifyingAITutorEvaluation/main/MRBench/MRBench_V1.json"
+  rubric_pdf_url: "https://raw.githubusercontent.com/kaushal0494/UnifyingAITutorEvaluation/main/Human_Annotation_Guidelines_Resources/Pedagogical_Ability_Assessment_Human_Evaluation_Guideline.pdf"
+  raw_filename: "MRBench_V1.json"
+  rubric_pdf_filename: "Pedagogical_Ability_Assessment_Human_Evaluation_Guideline.pdf"
+  tutor_family_map:
+    GPT4: openai
+    Sonnet: anthropic
+    Gemini: google
+    Mistral: mistral
+    Phi3: microsoft
+    Llama318B: meta
+    Llama31405B: meta
+  excluded_tutors:
+    - Expert
+    - Novice
+
+hf:
+  hf_embedding_model: "BAAI/bge-large-en-v1.5"
+  embedding_backend: "hf_inference"
+  embedding_batch_size: 32
+  hf_judge_model: "Qwen/Qwen2.5-72B-Instruct"
+  hf_provider: "auto"
+  judge_temperature: 0.0
+  judge_max_tokens: 512
+  judge_concurrency: 4
+  max_retries: 4
+  retry_base_delay: 1.5
+  timeout_seconds: 120.0
+
+paths:
+  data_raw: "data/raw"
+  data_processed: "data/processed"
+  cache_dir: "outputs/cache"
+  predictions_dir: "outputs/predictions"
+  evaluation_dir: "outputs/evaluation"
+  figures_dir: "outputs/figures"
+  report_path: "reports/evaluation_report.md"
+  prompt_path: "prompts/mrbench_rubric.yaml"

@@ -1,0 +1,176 @@
+"""Shared prediction schema, label taxonomy, and I/O validation helpers."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+TASKS: tuple[str, ...] = ("revealing_answer", "providing_guidance")
+REGIMES: tuple[str, ...] = ("unseen_conversations", "lofo_tutor_families")
+METHODS: tuple[str, ...] = ("tfidf", "embeddings", "llm_judge")
+
+TASK_LABELS: dict[str, list[str]] = {
+    "revealing_answer": ["No", "Yes"],
+    "providing_guidance": ["No", "To some extent", "Yes"],
+}
+
+PROB_COLUMNS: dict[str, str] = {
+    "No": "prob_No",
+    "To some extent": "prob_To some extent",
+    "Yes": "prob_Yes",
+}
+
+PREDICTION_COLUMNS: list[str] = [
+    "method",
+    "regime",
+    "task",
+    "fold_id",
+    "row_id",
+    "conversation_id",
+    "tutor_id",
+    "tutor_family",
+    "y_true",
+    "y_pred",
+    "prob_No",
+    "prob_To some extent",
+    "prob_Yes",
+    "confidence",
+    "input_mode",
+    "raw_rationale",
+]
+
+
+def get_text_column(input_mode: str) -> str:
+    """Map `input_mode` to the corresponding processed dataset text column."""
+    if input_mode == "with_context":
+        return "text_with_context"
+    if input_mode == "response_only":
+        return "text_response_only"
+    raise ValueError(
+        f"Unsupported input_mode={input_mode!r}. Expected 'with_context' or 'response_only'."
+    )
+
+
+def prediction_path(output_dir: str | Path, method: str, regime: str, task: str) -> Path:
+    """Return the canonical parquet path for a `(method, regime, task)` prediction table."""
+    return Path(output_dir) / f"{method}_{regime}_{task}.parquet"
+
+
+def validate_predictions(df: pd.DataFrame, task: str) -> pd.DataFrame:
+    """Validate prediction dataframe schema, labels, uniqueness, and probabilities.
+
+    Returns a copy with columns ordered according to `PREDICTION_COLUMNS`.
+    """
+    if task not in TASK_LABELS:
+        raise ValueError(f"Unknown task={task!r}. Expected one of {sorted(TASK_LABELS)}.")
+
+    missing = [col for col in PREDICTION_COLUMNS if col not in df.columns]
+    if missing:
+        raise ValueError(f"Prediction dataframe is missing required columns: {missing}")
+
+    if df.empty:
+        raise ValueError("Prediction dataframe must not be empty.")
+
+    validated = df[PREDICTION_COLUMNS].copy()
+
+    # Check non-nullness of identifier and label columns
+    required_non_null = [
+        "method",
+        "regime",
+        "task",
+        "fold_id",
+        "row_id",
+        "conversation_id",
+        "tutor_id",
+        "tutor_family",
+        "y_true",
+        "y_pred",
+        "input_mode",
+    ]
+    for col in required_non_null:
+        if validated[col].isna().any():
+            raise ValueError(f"Column {col!r} contains null values.")
+
+    if not (validated["task"] == task).all():
+        found_tasks = validated["task"].unique().tolist()
+        raise ValueError(f"Expected all rows to have task={task!r}, found {found_tasks}.")
+
+    if validated["row_id"].duplicated().any():
+        dup_count = int(validated["row_id"].duplicated().sum())
+        raise ValueError(
+            f"Prediction dataframe has {dup_count} duplicate row_id entries within one regime/task."
+        )
+
+    allowed_labels = set(TASK_LABELS[task])
+    for col in ("y_true", "y_pred"):
+        invalid = set(validated[col].astype(str).unique()) - allowed_labels
+        if invalid:
+            raise ValueError(
+                f"Invalid labels in {col!r} for task {task!r}: {sorted(invalid)}. "
+                f"Allowed: {TASK_LABELS[task]}."
+            )
+
+    # Validate probabilities if present (probabilistic methods such as tfidf/embeddings)
+    active_prob_cols = [PROB_COLUMNS[label] for label in TASK_LABELS[task]]
+    for col in PROB_COLUMNS.values():
+        validated[col] = pd.to_numeric(validated[col], errors="coerce")
+    validated["confidence"] = pd.to_numeric(validated["confidence"], errors="coerce")
+
+    has_any_probs = validated[active_prob_cols].notna().any().any()
+    if has_any_probs:
+        if validated[active_prob_cols].isna().any().any():
+            raise ValueError(
+                f"Active probability columns {active_prob_cols} contain partial NaN values."
+            )
+        probs = validated[active_prob_cols].to_numpy(dtype=float)
+        if np.any(probs < -1e-6) or np.any(probs > 1.0 + 1e-6):
+            raise ValueError("Probabilities must lie in [0, 1].")
+        row_sums = probs.sum(axis=1)
+        if not np.allclose(row_sums, 1.0, atol=1e-4):
+            max_err = float(np.max(np.abs(row_sums - 1.0)))
+            raise ValueError(f"Active class probabilities must sum to 1.0 (max error={max_err:.6f}).")
+        if task == "revealing_answer" and validated["prob_To some extent"].notna().any():
+            raise ValueError("prob_To some extent must be NaN for binary task 'revealing_answer'.")
+        if validated["confidence"].notna().any():
+            conf = validated["confidence"].dropna().to_numpy(dtype=float)
+            if np.any(conf < -1e-6) or np.any(conf > 1.0 + 1e-6):
+                raise ValueError("Confidence values must lie in [0, 1].")
+
+    return validated
+
+
+def save_predictions(
+    df: pd.DataFrame,
+    path: str | Path,
+    task: str | None = None,
+) -> Path:
+    """Validate and save predictions to a Parquet file."""
+    if task is None:
+        if "task" not in df.columns or df.empty:
+            raise ValueError("Cannot infer task from empty dataframe or missing 'task' column.")
+        unique_tasks = df["task"].dropna().unique().tolist()
+        if len(unique_tasks) != 1:
+            raise ValueError(f"Expected a single task in dataframe, found {unique_tasks}.")
+        task = str(unique_tasks[0])
+
+    validated = validate_predictions(df, task=task)
+    out_path = Path(path)
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    validated.to_parquet(out_path, index=False)
+    return out_path
+
+
+def load_predictions(path: str | Path, validate: bool = False) -> pd.DataFrame:
+    """Load a prediction Parquet file, optionally running schema validation."""
+    in_path = Path(path)
+    if not in_path.exists():
+        raise FileNotFoundError(f"Prediction file not found: {in_path}")
+    df = pd.read_parquet(in_path)
+    if validate:
+        unique_tasks = df["task"].dropna().unique().tolist()
+        if len(unique_tasks) != 1:
+            raise ValueError(f"Expected a single task in {in_path}, found {unique_tasks}.")
+        return validate_predictions(df, task=str(unique_tasks[0]))
+    return df

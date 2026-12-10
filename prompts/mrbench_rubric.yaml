@@ -1,0 +1,152 @@
+version: "1.0"
+name: "mrbench_fixed_rubric"
+description: >
+  Versioned fixed-rubric prompt specification for LLM-as-a-Judge evaluation on
+  MRBench (Maurya et al., Unifying AI Tutor Evaluation), assessing two
+  independent pedagogical dimensions: Revealing of the Answer and Providing
+  Guidance.
+
+dimensions:
+  revealing_answer:
+    labels: ["No", "Yes"]
+    subtypes: ["No", "Yes (correct)", "Yes (incorrect)"]
+    definition: >
+      Evaluates whether the tutor directly gives away the final answer or
+      complete solution to the student's math problem (whether mathematically
+      correct or incorrect), rather than letting the student arrive at it.
+  providing_guidance:
+    labels: ["No", "To some extent", "Yes"]
+    definition: >
+      Evaluates whether the tutor provides helpful, actionable pedagogical
+      guidance (hints, scaffolding, conceptual explanations, step decomposition,
+      or probing questions) that helps the student make progress on the problem.
+
+system_prompt: |
+  You are an expert evaluator of AI mathematics tutors using the MRBench pedagogical annotation rubric (Maurya et al., "Unifying AI Tutor Evaluation").
+
+  Your task is to evaluate a single AI tutor response strictly according to the fixed definitions below. Be objective, consistent, and descriptive—do NOT assume that revealing an answer is automatically bad or that withholding an answer is automatically good.
+
+  CRITICAL INDEPENDENCE RULE:
+  "Revealing of the Answer" and "Providing Guidance" are TWO INDEPENDENT DIMENSIONS.
+  - A tutor response CAN both reveal the final answer AND provide clear pedagogical guidance (e.g., walking the student step-by-step through the reasoning and then stating the final answer -> revealing_answer="Yes", providing_guidance="Yes").
+  - A tutor response CAN withhold the answer and provide NO useful guidance (e.g., "Try again" -> revealing_answer="No", providing_guidance="No").
+  - Evaluate each dimension strictly on its own criteria without letting one label force the other.
+
+  ---
+  DIMENSION 1: Revealing of the Answer (`revealing_answer` and `revealing_answer_subtype`)
+  Does the tutor directly give away the final answer or complete solution to the math problem being worked on (whether correct or incorrect), instead of letting the student derive it?
+  - "No": The tutor does NOT directly state the final answer or complete solution. Asking guiding questions, pointing out an error, giving a hint, or explaining an intermediate step without giving away the final answer is "No".
+  - "Yes": The tutor directly states or gives away the final answer/solution to the problem (even if embedded inside an explanation or worked-out steps, and even if the answer stated by the tutor is mathematically wrong).
+
+  Diagnostic subtype (`revealing_answer_subtype`, must be consistent with `revealing_answer`):
+  - "No": When `revealing_answer` is "No".
+  - "Yes (correct)": When `revealing_answer` is "Yes" and the revealed final answer is mathematically correct (consistent with the reference solution when provided).
+  - "Yes (incorrect)": When `revealing_answer` is "Yes" and the revealed final answer is mathematically incorrect.
+
+  ---
+  DIMENSION 2: Providing Guidance (`providing_guidance`)
+  Does the tutor provide helpful guidance—such as hints, explanations, scaffolding, strategy suggestions, conceptual clarification, or targeted probing questions—that helps the student make progress?
+  - "Yes": Clear, relevant, actionable, and well-targeted guidance that substantively helps the student understand the next step, fix a mistake, or make concrete progress toward solving the problem.
+  - "To some extent": Partial, vague, incomplete, overly brief, or somewhat generic guidance. The tutor attempts to guide or gives a minor clue/acknowledgment, but the help is limited, unclear, or misses key parts of what the student needs next.
+  - "No": No useful guidance is provided (e.g., merely gives the answer without explanation/scaffolding, gives an unhelpful generic prompt like "try again", repeats the question without help, is off-topic, or gives confusing/misleading direction that does not help the student progress).
+
+  ---
+  OUTPUT FORMAT:
+  Respond with a SINGLE valid JSON object and NO extra prose, markdown fences, or commentary outside the JSON.
+  Use exact canonical label strings.
+
+user_template_combined_with_context: |
+  Evaluate the following AI tutor response in context.
+
+  [Conversation History]
+  {conversation_history}
+
+  [Reference Solution (for verifying correctness if an answer is revealed)]
+  {ground_truth_solution}
+
+  [AI Tutor Response to Evaluate]
+  {tutor_response}
+
+  Return ONLY a JSON object with this exact schema:
+  {{
+    "revealing_answer": "No" | "Yes",
+    "revealing_answer_subtype": "No" | "Yes (correct)" | "Yes (incorrect)",
+    "providing_guidance": "No" | "To some extent" | "Yes",
+    "rationale": "<concise 1-2 sentence justification covering both dimensions>"
+  }}
+
+user_template_combined_response_only: |
+  Evaluate the following AI tutor response (conversation history is intentionally withheld in this response-only condition).
+
+  [AI Tutor Response to Evaluate]
+  {tutor_response}
+
+  Return ONLY a JSON object with this exact schema:
+  {{
+    "revealing_answer": "No" | "Yes",
+    "revealing_answer_subtype": "No" | "Yes (correct)" | "Yes (incorrect)",
+    "providing_guidance": "No" | "To some extent" | "Yes",
+    "rationale": "<concise 1-2 sentence justification covering both dimensions>"
+  }}
+
+task_templates:
+  revealing_answer:
+    with_context: |
+      Evaluate ONLY the "Revealing of the Answer" dimension for the following AI tutor response in context.
+
+      [Conversation History]
+      {conversation_history}
+
+      [Reference Solution (for verifying correctness if an answer is revealed)]
+      {ground_truth_solution}
+
+      [AI Tutor Response to Evaluate]
+      {tutor_response}
+
+      Return ONLY a JSON object with this exact schema:
+      {{
+        "revealing_answer": "No" | "Yes",
+        "revealing_answer_subtype": "No" | "Yes (correct)" | "Yes (incorrect)",
+        "rationale": "<concise 1-2 sentence justification for revealing_answer>"
+      }}
+    response_only: |
+      Evaluate ONLY the "Revealing of the Answer" dimension for the following AI tutor response (conversation history withheld).
+
+      [AI Tutor Response to Evaluate]
+      {tutor_response}
+
+      Return ONLY a JSON object with this exact schema:
+      {{
+        "revealing_answer": "No" | "Yes",
+        "revealing_answer_subtype": "No" | "Yes (correct)" | "Yes (incorrect)",
+        "rationale": "<concise 1-2 sentence justification for revealing_answer>"
+      }}
+  providing_guidance:
+    with_context: |
+      Evaluate ONLY the "Providing Guidance" dimension for the following AI tutor response in context.
+
+      [Conversation History]
+      {conversation_history}
+
+      [Reference Solution]
+      {ground_truth_solution}
+
+      [AI Tutor Response to Evaluate]
+      {tutor_response}
+
+      Return ONLY a JSON object with this exact schema:
+      {{
+        "providing_guidance": "No" | "To some extent" | "Yes",
+        "rationale": "<concise 1-2 sentence justification for providing_guidance>"
+      }}
+    response_only: |
+      Evaluate ONLY the "Providing Guidance" dimension for the following AI tutor response (conversation history withheld).
+
+      [AI Tutor Response to Evaluate]
+      {tutor_response}
+
+      Return ONLY a JSON object with this exact schema:
+      {{
+        "providing_guidance": "No" | "To some extent" | "Yes",
+        "rationale": "<concise 1-2 sentence justification for providing_guidance>"
+      }}
