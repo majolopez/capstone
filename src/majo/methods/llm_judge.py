@@ -55,6 +55,9 @@ VALID_BACKENDS = ("hf_inference", "local_vllm", "local_transformers")
 CANONICAL_REVEALING_SUBTYPES = ("No", "Yes (correct)", "Yes (incorrect)")
 TRANSIENT_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
 DEFAULT_VLLM_BATCH_SIZE = 32
+# Rubric prompt + conversation + 512 output tokens fit well within this. Capping it (instead of the
+# model's 40k default) leaves enough GPU memory for the KV cache on 24 GB cards like the L4.
+DEFAULT_VLLM_MAX_MODEL_LEN = 16384
 
 
 class JudgeParseError(ValueError):
@@ -395,7 +398,7 @@ class LocalVLLMJudgeClient:
         llm: Any | None = None,
         sampling_params_cls: Any | None = None,
         tensor_parallel_size: int = 1,
-        max_model_len: int | None = None,
+        max_model_len: int | None = DEFAULT_VLLM_MAX_MODEL_LEN,
     ) -> None:
         self.model_id = model_id
         self._supports_chat_template_kwargs = True

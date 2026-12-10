@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import gc
 import hashlib
 import inspect
 import json
@@ -91,6 +92,22 @@ def _score_inner_split(
                 f1_score(y_inner_va, y_hat, labels=labels, average="macro", zero_division=0)
             )
     return scores
+
+
+def _release_gpu_model(model: Any) -> None:
+    """Free GPU memory held by a local model so later stages (e.g. vLLM) can use the GPU."""
+    try:
+        model.to("cpu")
+    except Exception:
+        pass
+    gc.collect()
+    try:
+        import torch
+
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    except Exception:
+        pass
 
 
 def slugify_model_name(model_name: str) -> str:
@@ -351,6 +368,8 @@ def extract_embeddings(
             for (key, _), vec in zip(missing_pairs, norm_vecs, strict=True):
                 cache[key] = vec
             n_api_batches = int(np.ceil(len(missing_pairs) / max(1, batch_size)))
+            _release_gpu_model(st_model)
+            del st_model
 
         _save_embedding_cache(cache_path, cache, model_name=model_name)
 
