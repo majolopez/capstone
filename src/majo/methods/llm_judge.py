@@ -418,6 +418,7 @@ class LocalVLLMJudgeClient:
                 llm_kwargs: dict[str, Any] = {
                     "model": model_id,
                     "tensor_parallel_size": tensor_parallel_size,
+                    "enforce_eager": True,
                 }
                 if max_model_len is not None:
                     llm_kwargs["max_model_len"] = max_model_len
