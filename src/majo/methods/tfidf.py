@@ -11,6 +11,7 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
+from joblib import Parallel, delayed
 from sklearn.feature_extraction.text import TfidfVectorizer
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
@@ -50,6 +51,43 @@ def _build_vectorizer(ngram_range: tuple[int, int], min_df: int) -> TfidfVectori
         lowercase=True,
         max_features=20000,
     )
+
+
+def _score_inner_task(
+    X_train: list[str],
+    y_train: np.ndarray,
+    tr_idx: np.ndarray,
+    va_idx: np.ndarray,
+    ngram_range: tuple[int, int],
+    min_df: int,
+    c_options: list[float],
+    cw_options: list[str | None],
+    labels: list[str],
+    seed: int,
+) -> dict[tuple[float, str | None], float] | None:
+    """Score every (C, class_weight) for one inner split and vectorizer setting.
+
+    Returns None when the vectorizer cannot be fit (e.g. empty vocabulary on tiny data).
+    """
+    vec = _build_vectorizer(ngram_range, min_df)
+    try:
+        X_tr_mat = vec.fit_transform([X_train[i] for i in tr_idx])
+    except ValueError:
+        return None
+    X_va_mat = vec.transform([X_train[i] for i in va_idx])
+    y_inner_tr = y_train[tr_idx]
+    y_inner_va = y_train[va_idx]
+
+    scores: dict[tuple[float, str | None], float] = {}
+    for c_val in c_options:
+        for cw in cw_options:
+            clf = _build_classifier(c_val, cw, seed)
+            clf.fit(X_tr_mat, y_inner_tr)
+            y_hat = clf.predict(X_va_mat)
+            scores[(c_val, cw)] = float(
+                f1_score(y_inner_va, y_hat, labels=labels, average="macro", zero_division=0)
+            )
+    return scores
 
 
 _LOGREG_SUPPORTS_ALPHA = "alpha" in inspect.signature(LogisticRegression.__init__).parameters
@@ -117,6 +155,7 @@ def fit_predict_tfidf_fold(
     seed: int = 42,
     held_out_family: str | None = None,
     param_grid: dict[str, list[Any]] | None = None,
+    n_jobs: int = -1,
 ) -> tuple[pd.DataFrame, dict[str, Any], Pipeline]:
     """Tune and fit TF-IDF + LogisticRegression strictly on train_df, then predict test_df."""
     train_df = train_df.reset_index(drop=True)
@@ -187,42 +226,37 @@ def fit_predict_tfidf_fold(
         for cw in cw_options
     }
 
-    for tr_idx, va_idx in inner_splits:
-        X_inner_tr = [X_train[i] for i in tr_idx]
-        X_inner_va = [X_train[i] for i in va_idx]
-        y_inner_tr = y_train[tr_idx]
-        y_inner_va = y_train[va_idx]
-
-        if len(np.unique(y_inner_tr)) < 2:
+    # One task per (inner split, ngram, min_df); each fits its own vectorizer on the inner train fold.
+    inner_tasks: list[tuple[int, tuple[int, int], int]] = []
+    for split_idx, (tr_idx, _va_idx) in enumerate(inner_splits):
+        if len(np.unique(y_train[tr_idx])) < 2:
             for key in score_accumulator:
                 score_accumulator[key].append(0.0)
             continue
+        inner_tasks.extend(
+            (split_idx, ng, min_df) for ng in ngram_options for min_df in min_df_options
+        )
 
-        for ng in ngram_options:
-            for min_df in min_df_options:
-                vec = _build_vectorizer(ng, min_df)
-                try:
-                    X_tr_mat = vec.fit_transform(X_inner_tr)
-                except ValueError:
-                    # e.g. empty vocabulary when min_df exceeds document frequency on small data
-                    continue
-                X_va_mat = vec.transform(X_inner_va)
-
-                for c_val in c_options:
-                    for cw in cw_options:
-                        clf = _build_classifier(c_val, cw, seed)
-                        clf.fit(X_tr_mat, y_inner_tr)
-                        y_hat = clf.predict(X_va_mat)
-                        score = float(
-                            f1_score(
-                                y_inner_va,
-                                y_hat,
-                                labels=labels,
-                                average="macro",
-                                zero_division=0,
-                            )
-                        )
-                        score_accumulator[(ng, min_df, c_val, cw)].append(score)
+    results = Parallel(n_jobs=n_jobs)(
+        delayed(_score_inner_task)(
+            X_train=X_train,
+            y_train=y_train,
+            tr_idx=inner_splits[split_idx][0],
+            va_idx=inner_splits[split_idx][1],
+            ngram_range=ng,
+            min_df=min_df,
+            c_options=c_options,
+            cw_options=cw_options,
+            labels=labels,
+            seed=seed,
+        )
+        for split_idx, ng, min_df in inner_tasks
+    )
+    for (_split_idx, ng, min_df), scores in zip(inner_tasks, results, strict=True):
+        if scores is None:
+            continue
+        for (c_val, cw), score in scores.items():
+            score_accumulator[(ng, min_df, c_val, cw)].append(score)
 
     best_key: tuple[tuple[int, int], int, float, str | None] | None = None
     best_score = -1.0

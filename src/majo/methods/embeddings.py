@@ -18,6 +18,7 @@ from typing import Any
 import numpy as np
 import pandas as pd
 from dotenv import load_dotenv
+from joblib import Parallel, delayed
 from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import f1_score
 from sklearn.pipeline import Pipeline
@@ -61,6 +62,35 @@ def _build_classifier(C: float, class_weight: str | None, seed: int) -> Logistic
     else:
         kwargs["C"] = float(C)
     return LogisticRegression(**kwargs)
+
+
+def _score_inner_split(
+    X_train: np.ndarray,
+    y_train: np.ndarray,
+    tr_idx: np.ndarray,
+    va_idx: np.ndarray,
+    c_options: list[float],
+    cw_options: list[str | None],
+    labels: list[str],
+    seed: int,
+) -> dict[tuple[float, str | None], float]:
+    """Score every (C, class_weight) on one inner split; the scaler is fit on the inner train fold only."""
+    scaler = StandardScaler()
+    X_tr_scaled = scaler.fit_transform(X_train[tr_idx])
+    X_va_scaled = scaler.transform(X_train[va_idx])
+    y_inner_tr = y_train[tr_idx]
+    y_inner_va = y_train[va_idx]
+
+    scores: dict[tuple[float, str | None], float] = {}
+    for c_val in c_options:
+        for cw in cw_options:
+            clf = _build_classifier(c_val, cw, seed)
+            clf.fit(X_tr_scaled, y_inner_tr)
+            y_hat = clf.predict(X_va_scaled)
+            scores[(c_val, cw)] = float(
+                f1_score(y_inner_va, y_hat, labels=labels, average="macro", zero_division=0)
+            )
+    return scores
 
 
 def slugify_model_name(model_name: str) -> str:
@@ -293,6 +323,22 @@ def extract_embeddings(
             from sentence_transformers import SentenceTransformer
 
             st_model = SentenceTransformer(model_name)
+            device = str(getattr(st_model, "device", "unknown"))
+            gpu_name = ""
+            if device.startswith("cuda"):
+                try:
+                    import torch
+
+                    gpu_name = f" ({torch.cuda.get_device_name(st_model.device)})"
+                except Exception:  # logging only; never fail the stage over it
+                    pass
+            logger.info(
+                "Encoding %d texts with %s on device=%s%s",
+                len(missing_pairs),
+                model_name,
+                device,
+                gpu_name,
+            )
             missing_texts = [t for _, t in missing_pairs]
             encoded = st_model.encode(
                 missing_texts,
@@ -376,6 +422,7 @@ def fit_predict_embeddings_fold(
     seed: int = 42,
     held_out_family: str | None = None,
     param_grid: dict[str, list[Any]] | None = None,
+    n_jobs: int = -1,
 ) -> tuple[pd.DataFrame, dict[str, Any], Pipeline]:
     """Tune and fit StandardScaler + LogisticRegression strictly on train_df, then predict test_df."""
     train_df = train_df.reset_index(drop=True)
@@ -438,37 +485,30 @@ def fit_predict_embeddings_fold(
         (c_val, cw): [] for c_val in c_options for cw in cw_options
     }
 
+    valid_splits: list[tuple[np.ndarray, np.ndarray]] = []
     for tr_idx, va_idx in inner_splits:
-        X_inner_tr = X_train[tr_idx]
-        X_inner_va = X_train[va_idx]
-        y_inner_tr = y_train[tr_idx]
-        y_inner_va = y_train[va_idx]
-
-        if len(np.unique(y_inner_tr)) < 2:
+        if len(np.unique(y_train[tr_idx])) < 2:
             for key in score_accumulator:
                 score_accumulator[key].append(0.0)
             continue
+        valid_splits.append((tr_idx, va_idx))
 
-        # Fit StandardScaler strictly on inner training fold
-        scaler = StandardScaler()
-        X_tr_scaled = scaler.fit_transform(X_inner_tr)
-        X_va_scaled = scaler.transform(X_inner_va)
-
-        for c_val in c_options:
-            for cw in cw_options:
-                clf = _build_classifier(c_val, cw, seed)
-                clf.fit(X_tr_scaled, y_inner_tr)
-                y_hat = clf.predict(X_va_scaled)
-                score = float(
-                    f1_score(
-                        y_inner_va,
-                        y_hat,
-                        labels=labels,
-                        average="macro",
-                        zero_division=0,
-                    )
-                )
-                score_accumulator[(c_val, cw)].append(score)
+    results = Parallel(n_jobs=n_jobs)(
+        delayed(_score_inner_split)(
+            X_train=X_train,
+            y_train=y_train,
+            tr_idx=tr_idx,
+            va_idx=va_idx,
+            c_options=c_options,
+            cw_options=cw_options,
+            labels=labels,
+            seed=seed,
+        )
+        for tr_idx, va_idx in valid_splits
+    )
+    for scores in results:
+        for key, score in scores.items():
+            score_accumulator[key].append(score)
 
     best_key: tuple[float, str | None] = (1.0, None)
     best_score = -1.0
