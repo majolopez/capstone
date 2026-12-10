@@ -30,7 +30,14 @@ dev = [
     "ruff>=0.4",
 ]
 local = [
-    "sentence-transformers>=2.7",
+    "sentence-transformers>=3.0",
+]
+gpu = [
+    "sentence-transformers>=3.0",
+    "torch>=2.3",
+    "transformers>=4.46",
+    "accelerate>=0.34",
+    "vllm>=0.6",
 ]
 
 [tool.setuptools.packages.find]

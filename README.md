@@ -32,7 +32,7 @@ A response may **both** provide pedagogical guidance and reveal the final answer
 
 1. **TF-IDF + Logistic Regression (`tfidf`)**: Lexical n-gram baseline with inner conversation-grouped cross-validation for hyperparameter tuning (`ngram_range`, `C`, `class_weight`, `min_df`).
 2. **Frozen Semantic Embeddings + Logistic Regression (`embeddings`)**: Pretrained dense text representations (`BAAI/bge-large-en-v1.5`, strictly frozen—no fine-tuning) fetched via the Hugging Face Inference API (or optional local `sentence-transformers`), cached deterministically on disk, followed by `StandardScaler` + `LogisticRegression` tuned via inner conversation-grouped CV.
-3. **LLM-as-a-Judge with Fixed Rubric (`llm_judge`)**: Zero-shot structured rubric evaluation via the Hugging Face Inference API using `Qwen/Qwen2.5-72B-Instruct`, intentionally chosen **outside all 7 MRBench tutor families** to reduce self-preference bias, with a versioned YAML prompt (`prompts/mrbench_rubric.yaml`), strict JSON validation, retry logic, and resumable JSONL disk caching.
+3. **LLM-as-a-Judge with Fixed Rubric (`llm_judge`)**: Zero-shot structured rubric evaluation supporting both Hugging Face Inference Providers (`Qwen/Qwen3-235B-A22B-Instruct-2507`) and local GPU backends (`local_vllm` / `local_transformers`, defaulting to `Qwen/Qwen3-14B`), intentionally chosen **outside all 7 MRBench tutor families** to reduce self-preference bias, with a versioned YAML prompt (`prompts/mrbench_rubric.yaml`), strict JSON validation, `<think>` stripping, retry logic, and resumable JSONL disk caching.
 
 ---
 
@@ -41,7 +41,7 @@ A response may **both** provide pedagogical guidance and reveal the final answer
 - **Zero conversation leakage (`unseen_conversations`)**: 5-fold cross-validation grouped strictly by `conversation_id`. All 7 tutor responses belonging to a conversation are assigned together to either train or test.
 - **Strict Leave-One-Family-Out (`lofo_tutor_families`)**: 6 folds, each holding out an entire tutor family (e.g., both `Llama318B` and `Llama31405B` are held out together under `meta`). For supervised methods, the held-out family is excluded from training, vectorization/feature scaling, **and** inner cross-validation hyperparameter tuning.
 - **Conversation-clustered uncertainty quantification**: All 95% bootstrap confidence intervals and paired method significance tests resample **`conversation_id` clusters** with replacement rather than individual rows, accounting for within-conversation correlation across the 7 tutors.
-- **Outside-family LLM judge**: The default judge (`Qwen/Qwen2.5-72B-Instruct`, Qwen/Alibaba family) does not overlap with any of the 6 MRBench AI tutor families.
+- **Outside-family LLM judge**: The default judges (`Qwen/Qwen3-235B-A22B-Instruct-2507` for HF Inference Providers and `Qwen/Qwen3-14B` for local GPU runs, Qwen/Alibaba family) do not overlap with any of the 6 MRBench AI tutor families.
 - **Interpretive boundaries & limitations**:
   - This study evaluates automated classification reliability as a measurement instrument; it does **not** build a tutoring application or claim effects on student learning gains.
   - Revealing an answer is **not** automatically interpreted as pedagogically harmful.
@@ -80,7 +80,7 @@ cp .env.example .env
 # Edit .env and set HF_TOKEN=hf_...
 ```
 
-Default models and provider settings live in [configs/experiment.yaml](configs/experiment.yaml) (`hf_provider: "auto"`, `hf_embedding_model: "BAAI/bge-large-en-v1.5"`, `hf_judge_model: "Qwen/Qwen2.5-72B-Instruct"`). You can also override `MAJO_HF_PROVIDER`, `MAJO_EMBEDDING_MODEL`, or `MAJO_JUDGE_MODEL` in `.env`.
+Default models and provider settings live in [configs/experiment.yaml](configs/experiment.yaml) (`hf_provider: "auto"`, `hf_embedding_model: "BAAI/bge-large-en-v1.5"`, `hf_judge_model: "Qwen/Qwen3-235B-A22B-Instruct-2507"`, `local_judge_model: "Qwen/Qwen3-14B"`). You can also override `MAJO_HF_PROVIDER`, `MAJO_EMBEDDING_MODEL`, `MAJO_JUDGE_MODEL`, `MAJO_JUDGE_BACKEND`, or `MAJO_LOCAL_JUDGE_MODEL` in `.env`.
 
 ### 2. Download & Prepare MRBench V1
 
@@ -134,11 +134,79 @@ make run-embeddings INPUT_MODE=response_only
 
 ---
 
+## Running Everything on Hugging Face Jobs
+
+You can run the entire benchmark end-to-end (`download -> prepare -> splits -> tfidf -> embeddings -> llm_judge -> evaluate -> figures -> report`) with a single command using [scripts/run_hf_job.py](scripts/run_hf_job.py) and the `Makefile` shortcuts—either **GPU-native** (vLLM + local `sentence-transformers`) or via **HF Inference Providers** on a cheap CPU job.
+
+### 1. Preview the Exact HF Job Command Offline
+
+```bash
+make hf-job-dry
+```
+
+### 2. Submit a GPU-Native Hugging Face Job (No `HF_TOKEN` Needed for Public Models)
+
+Because `BAAI/bge-large-en-v1.5` and `Qwen/Qwen3-14B` are public ungated models, a GPU-native HF Job requires **no `HF_TOKEN` secret inside the job** (you only need local `hf auth login` to submit the job itself, and `-s HF_TOKEN` is only passed if you also upload artifacts with `HF_DATASET_REPO=...`):
+
+```bash
+# Default: l4x1 (24GB VRAM) + Qwen/Qwen3-14B via vLLM + local BGE embeddings
+make hf-job HF_REPO_URL=https://github.com/<your-org>/project-majo.git
+
+# Larger model on A100 (80GB VRAM) + automatic upload of outputs/ and reports/ to a Hub Dataset repo
+make hf-job \
+  HF_REPO_URL=https://github.com/<your-org>/project-majo.git \
+  HF_FLAVOR=a100-large \
+  JUDGE_MODEL=Qwen/Qwen3-32B \
+  HF_DATASET_REPO=<your-org>/majo-mrbench-results
+```
+
+| Hardware Flavor | VRAM | Recommended Judge Model | Notes |
+| --- | --- | --- | --- |
+| `l4x1` (default) / `a10g-small` | 24 GB | `Qwen/Qwen3-14B` | Cost-effective default for full 1,344-row benchmark |
+| `a100-large` | 80 GB | `Qwen/Qwen3-32B` | Higher capacity judge with fast vLLM throughput |
+| `cpu-basic` (`make hf-job-inference`) | CPU | `Qwen/Qwen3-235B-A22B-Instruct-2507` | Calls HF Inference Providers remotely (requires `HF_TOKEN`) |
+
+### 3. Submit a Lightweight CPU Job Using HF Inference Providers
+
+```bash
+make hf-job-inference \
+  HF_REPO_URL=https://github.com/<your-org>/project-majo.git \
+  HF_DATASET_REPO=<your-org>/majo-mrbench-results
+```
+
+This runs on `cpu-basic`, passes `-s HF_TOKEN` from your environment, and evaluates using `hf_inference` for both embeddings and `Qwen/Qwen3-235B-A22B-Instruct-2507`.
+
+### 4. Run Directly on a Local GPU Machine
+
+```bash
+pip install -e ".[gpu]"
+make run-gpu                       # defaults: local embeddings + local_vllm + Qwen/Qwen3-14B (no HF_TOKEN needed)
+make run-gpu JUDGE_BACKEND=local_transformers LIMIT=20
+```
+
+### 5. Stage Checkpointing & Crash Recovery
+
+`scripts/run_hf_job.py` writes an atomic stage manifest to `outputs/cache/pipeline_checkpoint.json` recording each stage's status, timestamp, duration, and configuration signature (`input_mode`, `embedding_backend`, `judge_backend`, `judge_model`, `limit`).
+
+- **Automatic resume (`--resume`, enabled by default)**: On re-run after an interruption (e.g., OOM, timeout, or preemption), completed stages whose signature still matches and whose output artifacts exist on disk are skipped automatically (and `embeddings` / `llm_judge` also resume row-by-row from their disk caches).
+- **Partial or full re-run**:
+  - `make run-gpu FROM_STAGE=evaluate` (clears checkpoints from `evaluate` onward and re-runs `evaluate -> figures -> report`).
+  - `make run-gpu FORCE=1` or `RESUME=0` (ignores checkpoints and re-runs every stage from scratch).
+  - Changing `JUDGE_MODEL` invalidates `llm_judge`, `evaluate`, `figures`, and `report` while reusing `download`, `prepare`, `splits`, `tfidf`, and `embeddings`; changing `INPUT_MODE` invalidates all modeling and evaluation stages.
+- **Ephemeral HF Job recovery (`--push-dataset-repo` + `--sync-checkpoints`)**: When `HF_DATASET_REPO=<org>/<repo>` is set, `--sync-checkpoints` is enabled by default—pulling any prior `outputs/cache/` and `outputs/predictions/` from the Hub dataset repo at startup and syncing checkpoints back after expensive stages (`embeddings`, `llm_judge`, and `report`) so a restarted HF Job picks up right where it left off. Pass `--no-sync-checkpoints` to disable mid-run syncing.
+
+### When Is `HF_TOKEN` Required?
+
+- **Not required**: `make test`, `make smoke`, `make run-tfidf`, `make hf-job-dry`, and GPU-native runs (`make run-gpu` / `make hf-job` without `HF_DATASET_REPO`) using public ungated models (`BAAI/bge-large-en-v1.5`, `Qwen/Qwen3-14B`, `Qwen/Qwen3-32B`).
+- **Required**: `hf_inference` mode (`make run-embeddings`, `make run-llm`, `make hf-job-inference`), pushing artifacts with `HF_DATASET_REPO=<org>/<repo>` (`--push-dataset-repo`), or accessing gated/private Hub models.
+
+---
+
 ## Makefile Shortcuts
 
 | Target | Description |
 | --- | --- |
-| `make help` | List all targets and optional variables (`CONFIG`, `INPUT_MODE`, `LIMIT`, `BACKEND`, `CONCURRENCY`) |
+| `make help` | List all targets and optional variables (`CONFIG`, `INPUT_MODE`, `LIMIT`, `HF_FLAVOR`, `JUDGE_BACKEND`, `JUDGE_MODEL`) |
 | `make setup` | Create `.venv` and install `majo` in editable mode with dev dependencies |
 | `make fetch` | Download `MRBench_V1.json` and the official rubric PDF into `data/raw/` |
 | `make prepare` | Build `data/processed/mrbench_v1.parquet` |
@@ -147,7 +215,11 @@ make run-embeddings INPUT_MODE=response_only
 | `make run-tfidf` | Train and evaluate TF-IDF + Logistic Regression across both regimes & tasks |
 | `make run-embeddings` | Extract cached frozen embeddings + Logistic Regression across both regimes & tasks |
 | `make run-llm-dry` | Dry-run LLM judge prompt validation and cost/call estimation (0 API calls) |
-| `make run-llm` | Run resumable LLM-as-a-Judge inference and project onto both evaluation regimes |
+| `make run-llm` | Run resumable LLM-as-a-Judge inference (supports `JUDGE_BACKEND=`, `JUDGE_MODEL=`, `LIMIT=`, `CONCURRENCY=`) |
+| `make run-gpu` | Run the full pipeline locally on GPU (`local` embeddings + `local_vllm`, no `HF_TOKEN` needed) |
+| `make hf-job-dry` | Print the exact `hf jobs run` GPU command without submitting (offline-safe) |
+| `make hf-job` | Submit the full GPU-native pipeline to Hugging Face Jobs (`HF_FLAVOR=l4x1` default) |
+| `make hf-job-inference` | Submit a `cpu-basic` Hugging Face Job using HF Inference Providers (`-s HF_TOKEN`) |
 | `make evaluate` | Compute metrics, conversation-clustered bootstrap CIs, paired tests, and error analysis |
 | `make figures` | Generate publication-quality PNG plots in `outputs/figures/` |
 | `make report` | Generate `reports/evaluation_report.md` from evaluation tables and figures |

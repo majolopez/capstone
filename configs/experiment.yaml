@@ -38,7 +38,9 @@ hf:
   hf_embedding_model: "BAAI/bge-large-en-v1.5"
   embedding_backend: "hf_inference"
   embedding_batch_size: 32
-  hf_judge_model: "Qwen/Qwen2.5-72B-Instruct"
+  hf_judge_model: "Qwen/Qwen3-235B-A22B-Instruct-2507"
+  judge_backend: "hf_inference"
+  local_judge_model: "Qwen/Qwen3-14B"
   hf_provider: "auto"
   judge_temperature: 0.0
   judge_max_tokens: 512

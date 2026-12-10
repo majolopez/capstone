@@ -39,7 +39,9 @@ def test_load_default_experiment_config() -> None:
     assert cfg.input_mode == "with_context"
     assert cfg.hf_embedding_model == "BAAI/bge-large-en-v1.5"
     assert cfg.embedding_backend == "hf_inference"
-    assert cfg.hf_judge_model == "Qwen/Qwen2.5-72B-Instruct"
+    assert cfg.hf_judge_model == "Qwen/Qwen3-235B-A22B-Instruct-2507"
+    assert cfg.judge_backend == "hf_inference"
+    assert cfg.local_judge_model == "Qwen/Qwen3-14B"
     assert cfg.hf_provider == "auto"
     assert cfg.judge_temperature == 0.0
     assert cfg.judge_max_tokens == 512

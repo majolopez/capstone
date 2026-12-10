@@ -1,10 +1,17 @@
-"""Method 3: Fixed-rubric LLM-as-a-Judge via Hugging Face Inference API.
+"""Method 3: Fixed-rubric LLM-as-a-Judge via HF Inference API or Local GPU Backends.
 
 Evaluates AI tutor responses on MRBench across two independent pedagogical
 dimensions (`revealing_answer` and `providing_guidance`) using a versioned
-YAML rubric, robust JSON extraction/validation with repair retries, a
-resumable JSONL disk cache, and zero-shot projection onto both evaluation
-regimes (`unseen_conversations` and `lofo_tutor_families`).
+YAML rubric, robust JSON extraction/validation (including `<think>...</think>`
+stripping and repair retries), a resumable JSONL disk cache, and zero-shot
+projection onto both evaluation regimes (`unseen_conversations` and
+`lofo_tutor_families`).
+
+Supported backends:
+- `hf_inference`: Hugging Face Inference Providers via `huggingface_hub.InferenceClient`.
+- `local_vllm`: Local GPU inference via `vllm` (no `HF_TOKEN` needed for public models).
+- `local_transformers`: Local CUDA/MPS/CPU inference via `transformers` + `torch`
+  (no `HF_TOKEN` needed for public models).
 """
 
 from __future__ import annotations
@@ -18,7 +25,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -44,8 +51,10 @@ logger = logging.getLogger(__name__)
 METHOD_NAME = "llm_judge"
 DEFAULT_RUBRIC_PATH = Path("prompts/mrbench_rubric.yaml")
 VALID_INPUT_MODES = ("with_context", "response_only")
+VALID_BACKENDS = ("hf_inference", "local_vllm", "local_transformers")
 CANONICAL_REVEALING_SUBTYPES = ("No", "Yes (correct)", "Yes (incorrect)")
 TRANSIENT_STATUS_CODES = {408, 409, 425, 429, 500, 502, 503, 504}
+DEFAULT_VLLM_BATCH_SIZE = 32
 
 
 class JudgeParseError(ValueError):
@@ -162,12 +171,34 @@ def render_messages(
     ]
 
 
+def strip_thinking_blocks(raw_text: str) -> str:
+    """Strip `<think>...</think>` reasoning blocks (e.g. from Qwen3 thinking models).
+
+    Also handles chat templates that inject an opening `<think>` into the prompt,
+    where the completion begins inside thinking and only emits a closing `</think>`
+    tag before the JSON payload.
+    """
+    if not isinstance(raw_text, str):
+        return ""
+    cleaned = re.sub(
+        r"<think>.*?</think>",
+        "",
+        raw_text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+    if "</think>" in cleaned.lower():
+        cleaned = re.split(r"</think>", cleaned, flags=re.IGNORECASE)[-1]
+    return cleaned.strip()
+
+
 def extract_json_object(raw_text: str) -> dict[str, Any]:
-    """Extract a JSON object from raw LLM output, handling markdown fences and wrappers."""
+    """Extract a JSON object from raw LLM output, stripping thinking blocks and fences."""
     if not isinstance(raw_text, str) or not raw_text.strip():
         raise JudgeParseError("Empty response text from LLM judge.")
 
-    text = raw_text.strip()
+    text = strip_thinking_blocks(raw_text)
+    if not text:
+        raise JudgeParseError("Response contained no content outside <think> blocks.")
 
     # 1. Strip markdown code fences if present.
     fence_match = re.search(r"```(?:json)?\s*(.*?)\s*```", text, flags=re.DOTALL | re.IGNORECASE)
@@ -325,6 +356,282 @@ def _append_cache_record(cache_path: Path, record: Mapping[str, Any], lock: thre
         fh.flush()
 
 
+def _format_messages_with_tokenizer(
+    tokenizer: Any | None,
+    messages: Sequence[Mapping[str, str]],
+) -> str:
+    """Format chat messages with a tokenizer's chat template (disabling Qwen3 thinking if supported)."""
+    msg_list = [dict(m) for m in messages]
+    if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
+        has_template = getattr(tokenizer, "chat_template", "present") is not None
+        if has_template:
+            try:
+                return str(
+                    tokenizer.apply_chat_template(
+                        msg_list,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                        enable_thinking=False,
+                    )
+                )
+            except TypeError:
+                return str(
+                    tokenizer.apply_chat_template(
+                        msg_list,
+                        tokenize=False,
+                        add_generation_prompt=True,
+                    )
+                )
+    return "\n\n".join(f"{m['role'].upper()}:\n{m['content']}" for m in msg_list) + "\n\nASSISTANT:\n"
+
+
+class LocalVLLMJudgeClient:
+    """Local GPU judge adapter backed by `vllm` (no `HF_TOKEN` needed for public models)."""
+
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        llm: Any | None = None,
+        sampling_params_cls: Any | None = None,
+        tensor_parallel_size: int = 1,
+        max_model_len: int | None = None,
+    ) -> None:
+        self.model_id = model_id
+        self._supports_chat_template_kwargs = True
+
+        if llm is None or sampling_params_cls is None:
+            try:
+                from vllm import LLM, SamplingParams
+            except ImportError as exc:
+                raise ImportError(
+                    "The 'local_vllm' backend requires `vllm`. "
+                    'Install GPU dependencies with `pip install -e ".[gpu]"`.'
+                ) from exc
+
+            if sampling_params_cls is None:
+                sampling_params_cls = SamplingParams
+            if llm is None:
+                llm_kwargs: dict[str, Any] = {
+                    "model": model_id,
+                    "tensor_parallel_size": tensor_parallel_size,
+                }
+                if max_model_len is not None:
+                    llm_kwargs["max_model_len"] = max_model_len
+                llm = LLM(**llm_kwargs)
+
+        self.llm = llm
+        self._sampling_params_cls = sampling_params_cls
+
+    @staticmethod
+    def _vllm_output_to_dict(output: Any) -> dict[str, Any]:
+        generations = getattr(output, "outputs", None) or []
+        first = generations[0] if generations else None
+        content = getattr(first, "text", "") if first is not None else ""
+        prompt_token_ids = getattr(output, "prompt_token_ids", None)
+        comp_token_ids = getattr(first, "token_ids", None) if first is not None else None
+        usage: dict[str, int | None] = {
+            "prompt_tokens": len(prompt_token_ids) if prompt_token_ids is not None else None,
+            "completion_tokens": len(comp_token_ids) if comp_token_ids is not None else None,
+        }
+        return {
+            "choices": [{"message": {"content": str(content)}}],
+            "usage": usage,
+        }
+
+    def chat_completion_batch(
+        self,
+        messages_batch: Sequence[list[dict[str, str]]],
+        *,
+        model: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 512,
+        **_: Any,
+    ) -> list[dict[str, Any]]:
+        """Run batched chat completions locally on the GPU via vLLM."""
+        del model
+        if not messages_batch:
+            return []
+
+        sampling_params = self._sampling_params_cls(
+            temperature=float(temperature),
+            max_tokens=int(max_tokens),
+        )
+
+        if hasattr(self.llm, "chat"):
+            batch_list = [list(msgs) for msgs in messages_batch]
+            outputs = None
+            if self._supports_chat_template_kwargs:
+                try:
+                    outputs = self.llm.chat(
+                        batch_list,
+                        sampling_params=sampling_params,
+                        chat_template_kwargs={"enable_thinking": False},
+                    )
+                except TypeError:
+                    self._supports_chat_template_kwargs = False
+            if outputs is None:
+                outputs = self.llm.chat(batch_list, sampling_params=sampling_params)
+        else:
+            tokenizer = (
+                self.llm.get_tokenizer() if hasattr(self.llm, "get_tokenizer") else None
+            )
+            prompts = [
+                _format_messages_with_tokenizer(tokenizer, msgs) for msgs in messages_batch
+            ]
+            outputs = self.llm.generate(prompts, sampling_params=sampling_params)
+
+        return [self._vllm_output_to_dict(out) for out in outputs]
+
+    def chat_completion(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 512,
+        **kwargs: Any,
+    ) -> dict[str, Any]:
+        """Run a single chat completion locally on the GPU via vLLM."""
+        results = self.chat_completion_batch(
+            [messages],
+            model=model,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            **kwargs,
+        )
+        return results[0]
+
+
+class LocalTransformersJudgeClient:
+    """Local CUDA/MPS/CPU judge adapter backed by `transformers` + `torch` (no `HF_TOKEN` needed)."""
+
+    def __init__(
+        self,
+        model_id: str,
+        *,
+        model: Any | None = None,
+        tokenizer: Any | None = None,
+        torch_module: Any | None = None,
+        device: str | None = None,
+    ) -> None:
+        self.model_id = model_id
+
+        if torch_module is None:
+            try:
+                import torch as torch_mod
+            except ImportError as exc:
+                raise ImportError(
+                    "The 'local_transformers' backend requires `torch` and `transformers`. "
+                    'Install GPU dependencies with `pip install -e ".[gpu]"`.'
+                ) from exc
+            torch_module = torch_mod
+        self._torch = torch_module
+
+        if device is None:
+            if self._torch.cuda.is_available():
+                device = "cuda"
+            elif (
+                hasattr(self._torch.backends, "mps")
+                and self._torch.backends.mps.is_available()
+            ):
+                device = "mps"
+            else:
+                device = "cpu"
+        self.device = device
+
+        if tokenizer is None or model is None:
+            try:
+                from transformers import AutoModelForCausalLM, AutoTokenizer
+            except ImportError as exc:
+                raise ImportError(
+                    "The 'local_transformers' backend requires `transformers`. "
+                    'Install GPU dependencies with `pip install -e ".[gpu]"`.'
+                ) from exc
+
+            if tokenizer is None:
+                tokenizer = AutoTokenizer.from_pretrained(model_id)
+            if model is None:
+                if self.device == "cuda":
+                    is_bf16 = (
+                        hasattr(self._torch.cuda, "is_bf16_supported")
+                        and self._torch.cuda.is_bf16_supported()
+                    )
+                    dtype = self._torch.bfloat16 if is_bf16 else self._torch.float16
+                    model = AutoModelForCausalLM.from_pretrained(
+                        model_id,
+                        torch_dtype=dtype,
+                        device_map="auto",
+                    )
+                elif self.device == "mps":
+                    model = AutoModelForCausalLM.from_pretrained(
+                        model_id,
+                        torch_dtype=self._torch.float16,
+                    )
+                    model.to(self.device)
+                else:
+                    model = AutoModelForCausalLM.from_pretrained(
+                        model_id,
+                        torch_dtype=self._torch.float32,
+                    )
+                    model.to(self.device)
+                model.eval()
+
+        self.tokenizer = tokenizer
+        self.model = model
+
+    def chat_completion(
+        self,
+        *,
+        messages: list[dict[str, str]],
+        model: str | None = None,
+        temperature: float = 0.0,
+        max_tokens: int = 512,
+        **_: Any,
+    ) -> dict[str, Any]:
+        """Run deterministic greedy generation (`do_sample=False`) via transformers."""
+        del model
+        prompt = _format_messages_with_tokenizer(self.tokenizer, messages)
+        encoded = self.tokenizer(prompt, return_tensors="pt")
+        target_device = getattr(self.model, "device", self.device)
+        if hasattr(encoded, "to"):
+            encoded = encoded.to(target_device)
+        else:
+            encoded = {
+                k: v.to(target_device) if hasattr(v, "to") else v for k, v in encoded.items()
+            }
+
+        input_ids = encoded["input_ids"]
+        prompt_len = int(input_ids.shape[-1])
+        pad_token_id = getattr(self.tokenizer, "pad_token_id", None)
+        if pad_token_id is None:
+            pad_token_id = getattr(self.tokenizer, "eos_token_id", None)
+
+        gen_kwargs: dict[str, Any] = {
+            "max_new_tokens": int(max_tokens),
+            "do_sample": False,
+        }
+        if temperature and float(temperature) > 0.0:
+            gen_kwargs["do_sample"] = True
+            gen_kwargs["temperature"] = float(temperature)
+        if pad_token_id is not None:
+            gen_kwargs["pad_token_id"] = pad_token_id
+
+        with self._torch.inference_mode():
+            generated = self.model.generate(**encoded, **gen_kwargs)
+
+        new_tokens = generated[0][prompt_len:]
+        content = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
+        completion_len = int(len(new_tokens))
+        return {
+            "choices": [{"message": {"content": str(content)}}],
+            "usage": {
+                "prompt_tokens": prompt_len,
+                "completion_tokens": completion_len,
+            },
+        }
+
+
 def _create_hf_client(
     *,
     model_id: str,
@@ -337,7 +644,8 @@ def _create_hf_client(
     if not token:
         raise RuntimeError(
             "HF_TOKEN environment variable is required for Hugging Face Inference API calls. "
-            "Set HF_TOKEN in your environment or .env file, or use --dry-run."
+            "Set HF_TOKEN in your environment or .env file, use --backend local_vllm / "
+            "local_transformers for public models, or use --dry-run."
         )
 
     from huggingface_hub import InferenceClient
@@ -350,6 +658,29 @@ def _create_hf_client(
         kwargs["timeout"] = timeout_seconds
 
     return InferenceClient(**kwargs)
+
+
+def _create_client_for_backend(
+    *,
+    backend: str,
+    model_id: str,
+    provider: str | None = "auto",
+    timeout_seconds: float | None = 120.0,
+) -> Any:
+    """Instantiate the appropriate judge client for `backend`."""
+    if backend == "hf_inference":
+        return _create_hf_client(
+            model_id=model_id,
+            provider=provider,
+            timeout_seconds=timeout_seconds,
+        )
+    if backend == "local_vllm":
+        return LocalVLLMJudgeClient(model_id=model_id)
+    if backend == "local_transformers":
+        return LocalTransformersJudgeClient(model_id=model_id)
+    raise ValueError(
+        f"Unsupported judge backend '{backend}'. Expected one of {VALID_BACKENDS}."
+    )
 
 
 def _extract_completion_content_and_usage(
@@ -467,6 +798,24 @@ def _call_chat_completion(
     return client.chat_completion(**base_kwargs)
 
 
+def _build_repair_messages(
+    base_messages: list[dict[str, str]],
+    bad_raw_text: str,
+    error: Exception,
+) -> list[dict[str, str]]:
+    return list(base_messages) + [
+        {"role": "assistant", "content": bad_raw_text or "<empty>"},
+        {
+            "role": "user",
+            "content": (
+                f"Your previous output failed JSON validation ({error}). "
+                "Reply ONLY with a single valid JSON object matching the exact "
+                "required keys and canonical label strings, with no extra text."
+            ),
+        },
+    ]
+
+
 def _judge_single_call(
     client: Any,
     messages: list[dict[str, str]],
@@ -478,18 +827,24 @@ def _judge_single_call(
     retry_base_delay: float,
     rf_state: _ResponseFormatState,
     task: str | None = None,
+    initial_conversation: list[dict[str, str]] | None = None,
+    initial_retries: int = 0,
+    initial_prompt_tokens: int = 0,
+    initial_completion_tokens: int = 0,
+    initial_has_usage: bool = False,
 ) -> dict[str, Any]:
     """Execute one logical judge call with JSON repair retries and transient backoff."""
-    conversation = list(messages)
-    total_prompt_tokens = 0
-    total_completion_tokens = 0
-    has_usage = False
+    conversation = list(initial_conversation) if initial_conversation is not None else list(messages)
+    total_prompt_tokens = initial_prompt_tokens
+    total_completion_tokens = initial_completion_tokens
+    has_usage = initial_has_usage
     raw_text = ""
-    retries_used = 0
+    retries_used = initial_retries
     last_error: Exception | None = None
     start_time = time.perf_counter()
 
-    for attempt in range(max_retries + 1):
+    remaining_attempts = max(0, max_retries - initial_retries) + 1
+    for attempt in range(remaining_attempts):
         try:
             response = _call_chat_completion(
                 client,
@@ -519,37 +874,26 @@ def _judge_single_call(
             }
         except JudgeParseError as exc:
             last_error = exc
-            if attempt >= max_retries:
+            if attempt >= remaining_attempts - 1:
                 break
             retries_used += 1
             logger.debug(
                 "Parse error on attempt %d/%d (%s); retrying with repair prompt.",
                 attempt + 1,
-                max_retries + 1,
+                remaining_attempts,
                 exc,
             )
-            # Keep conversation bounded: base prompt + latest bad reply + repair instruction.
-            conversation = list(messages) + [
-                {"role": "assistant", "content": raw_text or "<empty>"},
-                {
-                    "role": "user",
-                    "content": (
-                        f"Your previous output failed JSON validation ({exc}). "
-                        "Reply ONLY with a single valid JSON object matching the exact "
-                        "required keys and canonical label strings, with no extra text."
-                    ),
-                },
-            ]
+            conversation = _build_repair_messages(messages, raw_text, exc)
         except Exception as exc:
             last_error = exc
-            if not _is_transient_error(exc) or attempt >= max_retries:
+            if not _is_transient_error(exc) or attempt >= remaining_attempts - 1:
                 raise
             retries_used += 1
             delay = retry_base_delay * (2**attempt)
             logger.warning(
                 "Transient inference error on attempt %d/%d (%s); sleeping %.2fs.",
                 attempt + 1,
-                max_retries + 1,
+                remaining_attempts,
                 exc,
                 delay,
             )
@@ -569,12 +913,46 @@ def _judge_single_call(
     }
 
 
+def _make_combined_record(
+    *,
+    row_id: str,
+    model_id: str,
+    backend: str,
+    prompt_hash: str,
+    input_mode: str,
+    outcome: Mapping[str, Any],
+    timestamp: str,
+) -> dict[str, Any]:
+    parsed = outcome["parsed"] or {}
+    return {
+        "row_id": row_id,
+        "model": model_id,
+        "backend": backend,
+        "prompt_hash": prompt_hash,
+        "input_mode": input_mode,
+        "separate_tasks": False,
+        "revealing_answer": parsed.get("revealing_answer"),
+        "revealing_answer_subtype": parsed.get("revealing_answer_subtype"),
+        "providing_guidance": parsed.get("providing_guidance"),
+        "rationale": parsed.get("rationale", ""),
+        "raw_response": outcome["raw_response"],
+        "parse_status": outcome["parse_status"],
+        "retries": outcome["retries"],
+        "latency_s": outcome["latency_s"],
+        "prompt_tokens": outcome["prompt_tokens"],
+        "completion_tokens": outcome["completion_tokens"],
+        "error": outcome["error"],
+        "timestamp_utc": timestamp,
+    }
+
+
 def _evaluate_row(
     row: Mapping[str, Any],
     *,
     rubric: Mapping[str, Any],
     client: Any,
     model_id: str,
+    backend: str,
     prompt_hash: str,
     input_mode: str,
     separate_tasks: bool,
@@ -601,26 +979,15 @@ def _evaluate_row(
             rf_state=rf_state,
             task=None,
         )
-        parsed = outcome["parsed"] or {}
-        return {
-            "row_id": row_id,
-            "model": model_id,
-            "prompt_hash": prompt_hash,
-            "input_mode": input_mode,
-            "separate_tasks": False,
-            "revealing_answer": parsed.get("revealing_answer"),
-            "revealing_answer_subtype": parsed.get("revealing_answer_subtype"),
-            "providing_guidance": parsed.get("providing_guidance"),
-            "rationale": parsed.get("rationale", ""),
-            "raw_response": outcome["raw_response"],
-            "parse_status": outcome["parse_status"],
-            "retries": outcome["retries"],
-            "latency_s": outcome["latency_s"],
-            "prompt_tokens": outcome["prompt_tokens"],
-            "completion_tokens": outcome["completion_tokens"],
-            "error": outcome["error"],
-            "timestamp_utc": timestamp,
-        }
+        return _make_combined_record(
+            row_id=row_id,
+            model_id=model_id,
+            backend=backend,
+            prompt_hash=prompt_hash,
+            input_mode=input_mode,
+            outcome=outcome,
+            timestamp=timestamp,
+        )
 
     # Separate-tasks mode: two independent calls (one per pedagogical dimension).
     ra_messages = render_messages(rubric, row, input_mode=input_mode, task="revealing_answer")
@@ -659,6 +1026,7 @@ def _evaluate_row(
     return {
         "row_id": row_id,
         "model": model_id,
+        "backend": backend,
         "prompt_hash": prompt_hash,
         "input_mode": input_mode,
         "separate_tasks": True,
@@ -687,6 +1055,104 @@ def _evaluate_row(
     }
 
 
+def _evaluate_rows_batched(
+    rows: list[dict[str, Any]],
+    *,
+    rubric: Mapping[str, Any],
+    client: Any,
+    model_id: str,
+    backend: str,
+    prompt_hash: str,
+    input_mode: str,
+    temperature: float,
+    max_tokens: int,
+    max_retries: int,
+    retry_base_delay: float,
+    rf_state: _ResponseFormatState,
+    batch_size: int,
+    cache_path: Path,
+    cache_lock: threading.Lock,
+) -> list[dict[str, Any]]:
+    """Run batched initial inference (e.g. local_vllm) with per-row repair retries on parse errors."""
+    records: list[dict[str, Any]] = []
+    for start in range(0, len(rows), batch_size):
+        batch = rows[start : start + batch_size]
+        batch_messages = [
+            render_messages(rubric, row, input_mode=input_mode, task=None) for row in batch
+        ]
+        batch_start = time.perf_counter()
+        batch_responses = client.chat_completion_batch(
+            batch_messages,
+            model=model_id,
+            temperature=temperature,
+            max_tokens=max_tokens,
+        )
+        per_row_latency = (time.perf_counter() - batch_start) / max(1, len(batch))
+
+        for row, messages, response in zip(batch, batch_messages, batch_responses, strict=True):
+            row_id = str(row["row_id"])
+            timestamp = datetime.now(timezone.utc).isoformat()
+            raw_text, p_tok, c_tok = _extract_completion_content_and_usage(response)
+            has_usage = p_tok is not None or c_tok is not None
+            try:
+                parsed = parse_judge_response(raw_text, task=None)
+                outcome: dict[str, Any] = {
+                    "parsed": parsed,
+                    "raw_response": raw_text,
+                    "parse_status": "ok",
+                    "retries": 0,
+                    "latency_s": round(per_row_latency, 4),
+                    "prompt_tokens": int(p_tok) if p_tok is not None else None,
+                    "completion_tokens": int(c_tok) if c_tok is not None else None,
+                    "error": None,
+                }
+            except JudgeParseError as exc:
+                if max_retries > 0:
+                    repair_conv = _build_repair_messages(messages, raw_text, exc)
+                    outcome = _judge_single_call(
+                        client,
+                        messages,
+                        model_id=model_id,
+                        temperature=temperature,
+                        max_tokens=max_tokens,
+                        max_retries=max_retries,
+                        retry_base_delay=retry_base_delay,
+                        rf_state=rf_state,
+                        task=None,
+                        initial_conversation=repair_conv,
+                        initial_retries=1,
+                        initial_prompt_tokens=int(p_tok or 0),
+                        initial_completion_tokens=int(c_tok or 0),
+                        initial_has_usage=has_usage,
+                    )
+                    outcome["latency_s"] = round(per_row_latency + float(outcome["latency_s"]), 4)
+                else:
+                    outcome = {
+                        "parsed": None,
+                        "raw_response": raw_text,
+                        "parse_status": "failed",
+                        "retries": 0,
+                        "latency_s": round(per_row_latency, 4),
+                        "prompt_tokens": int(p_tok) if p_tok is not None else None,
+                        "completion_tokens": int(c_tok) if c_tok is not None else None,
+                        "error": str(exc),
+                    }
+
+            rec = _make_combined_record(
+                row_id=row_id,
+                model_id=model_id,
+                backend=backend,
+                prompt_hash=prompt_hash,
+                input_mode=input_mode,
+                outcome=outcome,
+                timestamp=timestamp,
+            )
+            _append_cache_record(cache_path, rec, cache_lock)
+            records.append(rec)
+
+    return records
+
+
 def _estimate_tokens(text: str) -> int:
     """Rough 4-chars-per-token heuristic for dry-run cost estimation."""
     return max(1, (len(text) + 3) // 4)
@@ -697,6 +1163,7 @@ def _build_dry_run_report(
     rubric: Mapping[str, Any],
     *,
     model_id: str,
+    backend: str,
     provider: str,
     rubric_path: Path,
     prompt_hash: str,
@@ -749,6 +1216,7 @@ def _build_dry_run_report(
     return {
         "dry_run": True,
         "method": METHOD_NAME,
+        "backend": backend,
         "model": model_id,
         "provider": provider,
         "rubric_path": str(rubric_path),
@@ -828,6 +1296,28 @@ def _project_predictions_to_regime(
     return pd.DataFrame(output_rows, columns=PREDICTION_COLUMNS)
 
 
+def _resolve_backend_and_model(
+    config: ExperimentConfig,
+    *,
+    backend: str | None,
+    model: str | None,
+) -> tuple[str, str]:
+    """Resolve judge backend and default model ID cleanly."""
+    resolved_backend = backend or getattr(config.hf, "judge_backend", None) or "hf_inference"
+    if resolved_backend not in VALID_BACKENDS:
+        raise ValueError(
+            f"Unsupported judge backend '{resolved_backend}'. Expected one of {VALID_BACKENDS}."
+        )
+
+    if model:
+        resolved_model = model
+    elif resolved_backend in ("local_vllm", "local_transformers"):
+        resolved_model = getattr(config.hf, "local_judge_model", None) or config.hf.hf_judge_model
+    else:
+        resolved_model = config.hf.hf_judge_model
+    return resolved_backend, resolved_model
+
+
 def run_llm_judge(
     config: ExperimentConfig,
     df: pd.DataFrame | None = None,
@@ -837,6 +1327,7 @@ def run_llm_judge(
     dry_run: bool = False,
     concurrency: int = 1,
     *,
+    backend: str | None = None,
     model: str | None = None,
     provider: str | None = None,
     input_mode: str | None = None,
@@ -844,6 +1335,7 @@ def run_llm_judge(
     separate_tasks: bool = False,
     max_retries: int | None = None,
     retry_base_delay: float | None = None,
+    vllm_batch_size: int = DEFAULT_VLLM_BATCH_SIZE,
 ) -> dict[str, Any]:
     """Run Method 3 (LLM-as-a-Judge with Fixed Rubric) end-to-end.
 
@@ -858,20 +1350,35 @@ def run_llm_judge(
         Optional pre-loaded splits dict. If None, loaded from
         `{config.paths.data_processed}/splits.json`.
     client:
-        Optional injectable `InferenceClient`-compatible object for offline testing.
+        Optional injectable `InferenceClient`-compatible (or local adapter) object for
+        offline testing.
     limit:
         If set, evaluate only the first `limit` unique rows of `df`.
     dry_run:
         If True, validate rubric, render sample prompts, and print call/token estimates
         without making any API calls or writing prediction files.
     concurrency:
-        Number of worker threads for API calls (`>= 1`).
+        Number of worker threads for `hf_inference` API calls (`>= 1`). Local GPU
+        backends execute sequentially (with native batching for `local_vllm`).
+    backend:
+        One of `"hf_inference"`, `"local_vllm"`, or `"local_transformers"`. Defaults
+        to `config.hf.judge_backend` (or `"hf_inference"`).
     """
     if concurrency < 1:
         raise ValueError(f"concurrency must be >= 1, got {concurrency}.")
+    if vllm_batch_size < 1:
+        raise ValueError(f"vllm_batch_size must be >= 1, got {vllm_batch_size}.")
 
-    resolved_model = model or config.hf.hf_judge_model
-    resolved_provider = provider if provider is not None else config.hf.hf_provider
+    resolved_backend, resolved_model = _resolve_backend_and_model(
+        config,
+        backend=backend,
+        model=model,
+    )
+    resolved_provider = (
+        (provider if provider is not None else config.hf.hf_provider)
+        if resolved_backend == "hf_inference"
+        else resolved_backend
+    )
     resolved_input_mode = input_mode or config.input_mode
     resolved_rubric_path = Path(rubric_path or config.paths.prompt_path)
     resolved_max_retries = (
@@ -913,6 +1420,7 @@ def run_llm_judge(
             eval_df,
             rubric,
             model_id=resolved_model,
+            backend=resolved_backend,
             provider=resolved_provider,
             rubric_path=resolved_rubric_path,
             prompt_hash=prompt_hash,
@@ -938,47 +1446,78 @@ def run_llm_judge(
     cached_hits = len(records_by_row_id)
     new_records: list[dict[str, Any]] = []
     cache_lock = threading.Lock()
-    rf_state = _ResponseFormatState(supported=True)
+    rf_state = _ResponseFormatState(supported=(resolved_backend == "hf_inference"))
 
     if rows_to_evaluate:
         active_client = client
         if active_client is None:
-            active_client = _create_hf_client(
+            active_client = _create_client_for_backend(
+                backend=resolved_backend,
                 model_id=resolved_model,
                 provider=resolved_provider,
                 timeout_seconds=timeout_seconds,
             )
 
-        def _process_one(row_dict: dict[str, Any]) -> dict[str, Any]:
-            rec = _evaluate_row(
-                row_dict,
+        is_local_backend = resolved_backend in ("local_vllm", "local_transformers")
+        use_batched = (
+            hasattr(active_client, "chat_completion_batch")
+            and not separate_tasks
+            and len(rows_to_evaluate) > 1
+        )
+
+        if use_batched:
+            batch_records = _evaluate_rows_batched(
+                rows_to_evaluate,
                 rubric=rubric,
                 client=active_client,
                 model_id=resolved_model,
+                backend=resolved_backend,
                 prompt_hash=prompt_hash,
                 input_mode=resolved_input_mode,
-                separate_tasks=separate_tasks,
                 temperature=temperature,
                 max_tokens=max_tokens,
                 max_retries=resolved_max_retries,
                 retry_base_delay=resolved_retry_delay,
                 rf_state=rf_state,
+                batch_size=vllm_batch_size,
+                cache_path=cache_path,
+                cache_lock=cache_lock,
             )
-            _append_cache_record(cache_path, rec, cache_lock)
-            return rec
-
-        if concurrency == 1 or len(rows_to_evaluate) == 1:
-            for row_dict in rows_to_evaluate:
-                rec = _process_one(row_dict)
+            for rec in batch_records:
                 records_by_row_id[str(rec["row_id"])] = rec
                 new_records.append(rec)
         else:
-            with ThreadPoolExecutor(max_workers=concurrency) as executor:
-                futures = [executor.submit(_process_one, r) for r in rows_to_evaluate]
-                for future in as_completed(futures):
-                    rec = future.result()
+            def _process_one(row_dict: dict[str, Any]) -> dict[str, Any]:
+                rec = _evaluate_row(
+                    row_dict,
+                    rubric=rubric,
+                    client=active_client,
+                    model_id=resolved_model,
+                    backend=resolved_backend,
+                    prompt_hash=prompt_hash,
+                    input_mode=resolved_input_mode,
+                    separate_tasks=separate_tasks,
+                    temperature=temperature,
+                    max_tokens=max_tokens,
+                    max_retries=resolved_max_retries,
+                    retry_base_delay=resolved_retry_delay,
+                    rf_state=rf_state,
+                )
+                _append_cache_record(cache_path, rec, cache_lock)
+                return rec
+
+            if is_local_backend or concurrency == 1 or len(rows_to_evaluate) == 1:
+                for row_dict in rows_to_evaluate:
+                    rec = _process_one(row_dict)
                     records_by_row_id[str(rec["row_id"])] = rec
                     new_records.append(rec)
+            else:
+                with ThreadPoolExecutor(max_workers=concurrency) as executor:
+                    futures = [executor.submit(_process_one, r) for r in rows_to_evaluate]
+                    for future in as_completed(futures):
+                        rec = future.result()
+                        records_by_row_id[str(rec["row_id"])] = rec
+                        new_records.append(rec)
 
     # Project zero-shot predictions onto both evaluation regimes and save parquets.
     predictions_dir = Path(config.paths.predictions_dir)
@@ -1030,6 +1569,7 @@ def run_llm_judge(
     run_stats: dict[str, Any] = {
         "dry_run": False,
         "method": METHOD_NAME,
+        "backend": resolved_backend,
         "model": resolved_model,
         "provider": resolved_provider,
         "rubric_path": str(resolved_rubric_path),
@@ -1068,13 +1608,23 @@ def run_llm_judge(
 
 def _build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Run Method 3: Fixed-rubric LLM-as-a-Judge via Hugging Face Inference API."
+        description="Run Method 3: Fixed-rubric LLM-as-a-Judge (HF Inference API or Local GPU)."
     )
     parser.add_argument(
         "--config",
         type=str,
         default="configs/experiment.yaml",
         help="Path to experiment YAML configuration.",
+    )
+    parser.add_argument(
+        "--backend",
+        type=str,
+        choices=VALID_BACKENDS,
+        default=None,
+        help=(
+            "Inference backend: 'hf_inference', 'local_vllm', or 'local_transformers' "
+            "(defaults to config.hf.judge_backend)."
+        ),
     )
     parser.add_argument(
         "--limit",
@@ -1097,7 +1647,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         "--model",
         type=str,
         default=None,
-        help="Override HF judge model ID (defaults to config.hf.hf_judge_model).",
+        help="Override judge model ID (defaults to config.hf.hf_judge_model or local_judge_model).",
     )
     parser.add_argument(
         "--provider",
@@ -1142,6 +1692,7 @@ def main(argv: list[str] | None = None) -> None:
         limit=args.limit,
         dry_run=args.dry_run,
         concurrency=concurrency,
+        backend=args.backend,
         model=args.model,
         provider=args.provider,
         input_mode=args.input_mode,
@@ -1151,6 +1702,7 @@ def main(argv: list[str] | None = None) -> None:
 
     if args.dry_run:
         print("=== LLM Judge Dry Run ===")
+        print(f"Backend:                {result['backend']}")
         print(f"Model:                  {result['model']} (provider={result['provider']})")
         print(f"Rubric:                 {result['rubric_path']} (v{result['rubric_version']})")
         print(f"Prompt hash:            {result['prompt_hash']}")

@@ -56,7 +56,9 @@ class HFConfig(BaseModel):
     hf_embedding_model: str = "BAAI/bge-large-en-v1.5"
     embedding_backend: Literal["hf_inference", "local"] = "hf_inference"
     embedding_batch_size: int = Field(default=32, ge=1)
-    hf_judge_model: str = "Qwen/Qwen2.5-72B-Instruct"
+    hf_judge_model: str = "Qwen/Qwen3-235B-A22B-Instruct-2507"
+    judge_backend: Literal["hf_inference", "local_vllm", "local_transformers"] = "hf_inference"
+    local_judge_model: str = "Qwen/Qwen3-14B"
     hf_provider: str = "auto"
     judge_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     judge_max_tokens: int = Field(default=512, ge=32)
@@ -142,6 +144,14 @@ class ExperimentConfig(BaseModel):
         return self.hf.hf_judge_model
 
     @property
+    def judge_backend(self) -> Literal["hf_inference", "local_vllm", "local_transformers"]:
+        return self.hf.judge_backend
+
+    @property
+    def local_judge_model(self) -> str:
+        return self.hf.local_judge_model
+
+    @property
     def hf_provider(self) -> str:
         return self.hf.hf_provider
 
@@ -188,5 +198,9 @@ def load_config(path: str | Path = "configs/experiment.yaml") -> ExperimentConfi
         hf_section["hf_embedding_model"] = os.environ["MAJO_EMBEDDING_MODEL"]
     if os.getenv("MAJO_JUDGE_MODEL"):
         hf_section["hf_judge_model"] = os.environ["MAJO_JUDGE_MODEL"]
+    if os.getenv("MAJO_JUDGE_BACKEND"):
+        hf_section["judge_backend"] = os.environ["MAJO_JUDGE_BACKEND"]
+    if os.getenv("MAJO_LOCAL_JUDGE_MODEL"):
+        hf_section["local_judge_model"] = os.environ["MAJO_LOCAL_JUDGE_MODEL"]
 
     return ExperimentConfig.model_validate(raw_data)

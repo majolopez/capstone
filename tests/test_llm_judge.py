@@ -4,10 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import sys
+from contextlib import nullcontext
 from pathlib import Path
-from types import SimpleNamespace
+from types import ModuleType, SimpleNamespace
 from typing import Any
 
+import numpy as np
 import pandas as pd
 import pytest
 import yaml
@@ -22,6 +25,8 @@ from majo.methods.base import (
 )
 from majo.methods.llm_judge import (
     JudgeParseError,
+    LocalTransformersJudgeClient,
+    LocalVLLMJudgeClient,
     compute_prompt_hash,
     get_cache_path,
     load_rubric,
@@ -29,6 +34,7 @@ from majo.methods.llm_judge import (
     parse_judge_response,
     render_messages,
     run_llm_judge,
+    strip_thinking_blocks,
 )
 
 
@@ -100,13 +106,13 @@ class FakeJudgeClient:
         else:
             guidance = "No"
 
-        if "evaluate only the \"revealing of the answer\"" in user_text.lower():
+        if 'evaluate only the "revealing of the answer"' in user_text.lower():
             payload = {
                 "revealing_answer": "Yes" if reveals else "No",
                 "revealing_answer_subtype": "Yes (correct)" if reveals else "No",
                 "rationale": "Evaluated answer revelation only.",
             }
-        elif "evaluate only the \"providing guidance\"" in user_text.lower():
+        elif 'evaluate only the "providing guidance"' in user_text.lower():
             payload = {
                 "providing_guidance": guidance,
                 "rationale": "Evaluated pedagogical guidance only.",
@@ -181,6 +187,7 @@ def test_dry_run_makes_zero_api_calls(
         dry_run=True,
     )
     assert report["dry_run"] is True
+    assert report["backend"] == "hf_inference"
     assert report["total_rows"] == len(prepared_df)
     assert report["estimated_api_calls"] == len(prepared_df)
     assert report["estimated_total_prompt_tokens"] > 0
@@ -202,13 +209,15 @@ def test_dry_run_makes_zero_api_calls(
     assert report_sep["estimated_api_calls"] == 2 * len(prepared_df)
 
 
-def test_cli_dry_run_offline(
+def test_cli_dry_run_and_backend_flag_offline(
     tmp_path: Path,
     tmp_config: ExperimentConfig,
     prepared_df: pd.DataFrame,
     prepared_splits: dict[str, Any],
     capsys: pytest.CaptureFixture[str],
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
     cfg_path = tmp_path / "exp.yaml"
     cfg_dict = tmp_config.model_dump(mode="json")
     with cfg_path.open("w", encoding="utf-8") as fh:
@@ -217,7 +226,31 @@ def test_cli_dry_run_offline(
     main(["--config", str(cfg_path), "--dry-run", "--limit", "5"])
     captured = capsys.readouterr().out
     assert "LLM Judge Dry Run" in captured
+    assert "Backend:                hf_inference" in captured
     assert "Estimated API calls:    5" in captured
+
+    main(["--config", str(cfg_path), "--backend", "local_vllm", "--dry-run", "--limit", "4"])
+    captured_vllm = capsys.readouterr().out
+    assert "Backend:                local_vllm" in captured_vllm
+    assert tmp_config.hf.local_judge_model in captured_vllm
+    assert "Estimated API calls:    4" in captured_vllm
+
+    main(
+        [
+            "--config",
+            str(cfg_path),
+            "--backend",
+            "local_transformers",
+            "--model",
+            "Qwen/Qwen3-32B",
+            "--dry-run",
+            "--limit",
+            "2",
+        ]
+    )
+    captured_tf = capsys.readouterr().out
+    assert "Backend:                local_transformers" in captured_tf
+    assert "Qwen/Qwen3-32B" in captured_tf
 
 
 def test_json_parsing_variants_and_normalization() -> None:
@@ -242,7 +275,7 @@ def test_json_parsing_variants_and_normalization() -> None:
     fenced = (
         "Here is the evaluation:\n"
         "```json\n"
-        '{\n'
+        "{\n"
         '  "revealing_answer": "  YES ",\n'
         '  "revealing_answer_subtype": "yes (but the answer is incorrect)",\n'
         '  "providing_guidance": "  to_some_extent ",\n'
@@ -282,6 +315,40 @@ def test_json_parsing_variants_and_normalization() -> None:
                 }
             )
         )
+
+
+def test_think_block_stripping_and_qwen3_parsing() -> None:
+    # 1. Complete <think>...</think> block containing distracting braces before valid JSON
+    qwen_output = (
+        "<think>\n"
+        'Let me check both dimensions. Draft idea: {"revealing_answer": "Yes", "providing_guidance": "No"}.\n'
+        "Wait, actually the tutor only asks a guiding question without revealing the answer.\n"
+        "</think>\n"
+        '{"revealing_answer": "No", "revealing_answer_subtype": "No", '
+        '"providing_guidance": "Yes", "rationale": "Guides student without stating answer."}'
+    )
+    parsed = parse_judge_response(qwen_output)
+    assert parsed["revealing_answer"] == "No"
+    assert parsed["providing_guidance"] == "Yes"
+    assert parsed["rationale"] == "Guides student without stating answer."
+
+    # 2. Prompt-injected <think> prefix where completion only emits closing </think> + fenced JSON
+    orphan_close = (
+        "Reasoning step 1...\nReasoning step 2...\n</THINK>\n"
+        "```json\n"
+        '{"revealing_answer": "Yes", "revealing_answer_subtype": "Yes (correct)", '
+        '"providing_guidance": "To some extent", "rationale": "States final value with brief hint."}\n'
+        "```"
+    )
+    parsed_orphan = parse_judge_response(orphan_close)
+    assert parsed_orphan["revealing_answer"] == "Yes"
+    assert parsed_orphan["revealing_answer_subtype"] == "Yes (correct)"
+    assert parsed_orphan["providing_guidance"] == "To some extent"
+
+    # 3. Only thinking block with no payload raises JudgeParseError
+    assert strip_thinking_blocks("<think>only thoughts</think>") == ""
+    with pytest.raises(JudgeParseError):
+        parse_judge_response("<think>only thoughts</think>")
 
 
 def test_malformed_json_triggers_retry_and_recovers(
@@ -498,3 +565,274 @@ def test_separate_tasks_mode(
     assert stats["separate_tasks"] is True
     assert stats["api_calls_logical"] == 8
     assert stats["parse_successes"] == 4
+
+
+def test_local_vllm_backend_offline_batched_retry_and_cache_without_hf_token(
+    tmp_config: ExperimentConfig,
+    prepared_df: pd.DataFrame,
+    prepared_splits: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+
+    created_models: list[str] = []
+    chat_calls: list[dict[str, Any]] = []
+
+    class FakeSamplingParams:
+        def __init__(self, *, temperature: float = 0.0, max_tokens: int = 512) -> None:
+            self.temperature = temperature
+            self.max_tokens = max_tokens
+
+    class FakeVLLM:
+        def __init__(self, *, model: str, tensor_parallel_size: int = 1, **_: Any) -> None:
+            created_models.append(model)
+            self._call_idx = 0
+
+        def chat(
+            self,
+            messages_batch: list[list[dict[str, str]]],
+            *,
+            sampling_params: FakeSamplingParams,
+            chat_template_kwargs: dict[str, Any] | None = None,
+        ) -> list[Any]:
+            chat_calls.append(
+                {
+                    "batch_size": len(messages_batch),
+                    "temperature": sampling_params.temperature,
+                    "max_tokens": sampling_params.max_tokens,
+                    "chat_template_kwargs": chat_template_kwargs,
+                }
+            )
+            outputs = []
+            for idx, _msgs in enumerate(messages_batch):
+                if self._call_idx == 0 and idx == 1:
+                    # Trigger repair retry on the second row of the first batch
+                    text = "{malformed json from batch"
+                else:
+                    text = (
+                        "<think>Checking tutor response carefully.</think>\n"
+                        '{"revealing_answer": "No", "revealing_answer_subtype": "No", '
+                        '"providing_guidance": "Yes", "rationale": "Local vLLM verdict."}'
+                    )
+                outputs.append(
+                    SimpleNamespace(
+                        prompt_token_ids=[1, 2, 3, 4],
+                        outputs=[SimpleNamespace(text=text, token_ids=[10, 11, 12])],
+                    )
+                )
+            self._call_idx += 1
+            return outputs
+
+    fake_vllm_mod = ModuleType("vllm")
+    fake_vllm_mod.LLM = FakeVLLM  # type: ignore[attr-defined]
+    fake_vllm_mod.SamplingParams = FakeSamplingParams  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "vllm", fake_vllm_mod)
+
+    stats = run_llm_judge(
+        config=tmp_config,
+        df=prepared_df,
+        splits=prepared_splits,
+        backend="local_vllm",
+        limit=6,
+        vllm_batch_size=4,
+        max_retries=2,
+        retry_base_delay=0.0,
+    )
+    assert created_models == [tmp_config.hf.local_judge_model]
+    assert stats["backend"] == "local_vllm"
+    assert stats["model"] == tmp_config.hf.local_judge_model
+    assert stats["parse_successes"] == 6
+    assert stats["parse_failures"] == 0
+    assert stats["total_retries"] == 1
+    # Two batches (4 + 2) plus 1 single-row repair call
+    assert [c["batch_size"] for c in chat_calls] == [4, 1, 2]
+    assert all(c["temperature"] == 0.0 for c in chat_calls)
+    assert chat_calls[0]["chat_template_kwargs"] == {"enable_thinking": False}
+
+    # Verify cache resume hits all 6 rows with ZERO new vLLM calls
+    before_calls = len(chat_calls)
+    stats_resumed = run_llm_judge(
+        config=tmp_config,
+        df=prepared_df,
+        splits=prepared_splits,
+        backend="local_vllm",
+        limit=6,
+    )
+    assert stats_resumed["cached_hits"] == 6
+    assert stats_resumed["newly_evaluated_rows"] == 0
+    assert len(chat_calls) == before_calls
+
+
+def test_local_vllm_generate_fallback_without_chat_method() -> None:
+    generate_calls: list[list[str]] = []
+
+    class FakeSamplingParams:
+        def __init__(self, *, temperature: float = 0.0, max_tokens: int = 512) -> None:
+            self.temperature = temperature
+            self.max_tokens = max_tokens
+
+    class FakeTokenizer:
+        chat_template = "present"
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+        ) -> str:
+            assert tokenize is False and add_generation_prompt is True
+            return f"PROMPT::{messages[-1]['content']}"
+
+    class LegacyVLLM:
+        def get_tokenizer(self) -> FakeTokenizer:
+            return FakeTokenizer()
+
+        def generate(self, prompts: list[str], *, sampling_params: Any) -> list[Any]:
+            generate_calls.append(prompts)
+            return [
+                SimpleNamespace(
+                    prompt_token_ids=[1, 2],
+                    outputs=[
+                        SimpleNamespace(
+                            text='{"revealing_answer": "Yes", "revealing_answer_subtype": "Yes (correct)", "providing_guidance": "No", "rationale": "Direct answer."}',
+                            token_ids=[5, 6],
+                        )
+                    ],
+                )
+                for _ in prompts
+            ]
+
+    adapter = LocalVLLMJudgeClient(
+        model_id="Qwen/Qwen3-14B",
+        llm=LegacyVLLM(),
+        sampling_params_cls=FakeSamplingParams,
+    )
+    resp = adapter.chat_completion(
+        messages=[
+            {"role": "system", "content": "sys"},
+            {"role": "user", "content": "usr"},
+        ],
+        temperature=0.0,
+        max_tokens=128,
+    )
+    assert generate_calls == [["PROMPT::usr"]]
+    parsed = parse_judge_response(resp["choices"][0]["message"]["content"])
+    assert parsed["revealing_answer"] == "Yes"
+    assert parsed["providing_guidance"] == "No"
+
+
+def test_local_transformers_backend_offline_without_hf_token(
+    tmp_config: ExperimentConfig,
+    prepared_df: pd.DataFrame,
+    prepared_splits: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("HF_TOKEN", raising=False)
+
+    generate_kwargs_log: list[dict[str, Any]] = []
+    loaded_models: list[str] = []
+
+    class FakeTensor(np.ndarray):
+        def to(self, _device: Any) -> FakeTensor:
+            return self
+
+    def _make_tensor(arr: list[list[int]]) -> FakeTensor:
+        return np.asarray(arr, dtype=int).view(FakeTensor)
+
+    class FakeTokenizer:
+        chat_template = "qwen3"
+        pad_token_id = 0
+        eos_token_id = 2
+
+        @classmethod
+        def from_pretrained(cls, model_id: str) -> FakeTokenizer:
+            loaded_models.append(f"tok:{model_id}")
+            return cls()
+
+        def apply_chat_template(
+            self,
+            messages: list[dict[str, str]],
+            *,
+            tokenize: bool = False,
+            add_generation_prompt: bool = True,
+            enable_thinking: bool = True,
+        ) -> str:
+            assert tokenize is False and add_generation_prompt is True and enable_thinking is False
+            return messages[-1]["content"]
+
+        def __call__(self, prompt: str, *, return_tensors: str = "pt") -> dict[str, FakeTensor]:
+            assert return_tensors == "pt"
+            return {"input_ids": _make_tensor([[101, 102, 103]])}
+
+        def decode(self, token_ids: Any, *, skip_special_tokens: bool = True) -> str:
+            assert skip_special_tokens is True
+            assert list(token_ids) == [201, 202]
+            return (
+                "<think>Internal check</think>\n"
+                '{"revealing_answer": "Yes", "revealing_answer_subtype": "Yes (correct)", '
+                '"providing_guidance": "To some extent", "rationale": "Transformers greedy output."}'
+            )
+
+    class FakeCausalLM:
+        device = "cpu"
+
+        @classmethod
+        def from_pretrained(cls, model_id: str, **_: Any) -> FakeCausalLM:
+            loaded_models.append(f"model:{model_id}")
+            return cls()
+
+        def to(self, device: str) -> FakeCausalLM:
+            self.device = device
+            return self
+
+        def eval(self) -> FakeCausalLM:
+            return self
+
+        def generate(self, **kwargs: Any) -> FakeTensor:
+            generate_kwargs_log.append(kwargs)
+            # 3 prompt tokens + 2 generated tokens
+            return _make_tensor([[101, 102, 103, 201, 202]])
+
+    fake_torch = ModuleType("torch")
+    fake_torch.float16 = "float16"  # type: ignore[attr-defined]
+    fake_torch.bfloat16 = "bfloat16"  # type: ignore[attr-defined]
+    fake_torch.float32 = "float32"  # type: ignore[attr-defined]
+    fake_torch.cuda = SimpleNamespace(is_available=lambda: False)  # type: ignore[attr-defined]
+    fake_torch.backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: False))  # type: ignore[attr-defined]
+    fake_torch.inference_mode = lambda: nullcontext()  # type: ignore[attr-defined]
+
+    fake_transformers = ModuleType("transformers")
+    fake_transformers.AutoTokenizer = FakeTokenizer  # type: ignore[attr-defined]
+    fake_transformers.AutoModelForCausalLM = FakeCausalLM  # type: ignore[attr-defined]
+
+    monkeypatch.setitem(sys.modules, "torch", fake_torch)
+    monkeypatch.setitem(sys.modules, "transformers", fake_transformers)
+
+    stats = run_llm_judge(
+        config=tmp_config,
+        df=prepared_df,
+        splits=prepared_splits,
+        backend="local_transformers",
+        limit=3,
+    )
+    assert loaded_models == [
+        f"tok:{tmp_config.hf.local_judge_model}",
+        f"model:{tmp_config.hf.local_judge_model}",
+    ]
+    assert stats["backend"] == "local_transformers"
+    assert stats["parse_successes"] == 3
+    assert stats["parse_failures"] == 0
+    assert len(generate_kwargs_log) == 3
+    assert all(kw["do_sample"] is False for kw in generate_kwargs_log)
+    assert all("temperature" not in kw for kw in generate_kwargs_log)
+    assert stats["total_prompt_tokens"] == 9
+    assert stats["total_completion_tokens"] == 6
+
+    # Verify direct adapter instantiation works on mocked MPS too
+    fake_torch.backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True))  # type: ignore[attr-defined]
+    adapter = LocalTransformersJudgeClient(
+        model_id="Qwen/Qwen3-14B",
+        torch_module=fake_torch,
+    )
+    assert adapter.device == "mps"
