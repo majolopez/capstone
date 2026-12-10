@@ -135,7 +135,7 @@ def test_resolve_runtime_plan_token_checkpoint_and_model_defaults(
 ) -> None:
     mod = _load_run_hf_job_module()
 
-    # Local GPU backends require NO HF_TOKEN and default to local_judge_model (Qwen/Qwen3-14B)
+    # Local GPU backends require NO HF_TOKEN and default to local_judge_model (Qwen/Qwen3-8B)
     gpu_plan = mod.resolve_runtime_plan(
         tmp_config,
         embedding_backend="local",
@@ -143,7 +143,7 @@ def test_resolve_runtime_plan_token_checkpoint_and_model_defaults(
     )
     assert gpu_plan["embedding_backend"] == "local"
     assert gpu_plan["judge_backend"] == "local_vllm"
-    assert gpu_plan["judge_model"] == "Qwen/Qwen3-14B"
+    assert gpu_plan["judge_model"] == "Qwen/Qwen3-8B"
     assert gpu_plan["requires_hf_token"] is False
     assert gpu_plan["resume"] is True
     assert gpu_plan["sync_checkpoints"] is False
@@ -239,7 +239,7 @@ def test_dry_run_invokes_llm_judge_dry_run_when_prepared(
     assert len(judge_calls) == 1
     assert judge_calls[0]["dry_run"] is True
     assert judge_calls[0]["limit"] == 10
-    assert judge_calls[0]["model"] == "Qwen/Qwen3-14B"
+    assert judge_calls[0]["model"] == "Qwen/Qwen3-8B"
     assert judge_calls[0]["backend"] == "local_vllm"
 
 
@@ -377,13 +377,13 @@ def test_signature_change_invalidates_affected_checkpoints(
 ) -> None:
     mod = _load_run_hf_job_module()
 
-    # Initial complete run with Qwen/Qwen3-14B & with_context
+    # Initial complete run with Qwen/Qwen3-8B & with_context
     init_exec: list[str] = []
     mod.run_pipeline(
         tmp_config,
         embedding_backend="local",
         judge_backend="local_vllm",
-        judge_model="Qwen/Qwen3-14B",
+        judge_model="Qwen/Qwen3-8B",
         input_mode="with_context",
         stage_hooks=_make_materializing_hooks(tmp_config, prepared_df, prepared_splits, init_exec),
     )
@@ -448,7 +448,7 @@ def test_mocked_hub_checkpoint_pull_and_midrun_sync(
                 tmp_config,
                 embedding_backend="local",
                 judge_backend="local_vllm",
-                judge_model="Qwen/Qwen3-14B",
+                judge_model="Qwen/Qwen3-8B",
                 push_dataset_repo="test-org/majo-results",
             )
             stages: dict[str, Any] = {}
@@ -488,7 +488,7 @@ def test_mocked_hub_checkpoint_pull_and_midrun_sync(
         tmp_config,
         embedding_backend="local",
         judge_backend="local_vllm",
-        judge_model="Qwen/Qwen3-14B",
+        judge_model="Qwen/Qwen3-8B",
         push_dataset_repo="test-org/majo-results",
         stage_hooks=_make_materializing_hooks(tmp_config, prepared_df, prepared_splits, exec_fresh),
         hf_api=api_fresh,
@@ -514,7 +514,7 @@ def test_mocked_hub_checkpoint_pull_and_midrun_sync(
         tmp_config,
         embedding_backend="local",
         judge_backend="local_vllm",
-        judge_model="Qwen/Qwen3-14B",
+        judge_model="Qwen/Qwen3-8B",
         push_dataset_repo="test-org/majo-results",
         stage_hooks=_make_materializing_hooks(tmp_config, prepared_df, prepared_splits, exec_resume),
         hf_api=api_resume,

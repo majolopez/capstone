@@ -704,7 +704,7 @@ def test_local_vllm_generate_fallback_without_chat_method() -> None:
             ]
 
     adapter = LocalVLLMJudgeClient(
-        model_id="Qwen/Qwen3-14B",
+        model_id="Qwen/Qwen3-8B",
         llm=LegacyVLLM(),
         sampling_params_cls=FakeSamplingParams,
     )
@@ -832,7 +832,7 @@ def test_local_transformers_backend_offline_without_hf_token(
     # Verify direct adapter instantiation works on mocked MPS too
     fake_torch.backends = SimpleNamespace(mps=SimpleNamespace(is_available=lambda: True))  # type: ignore[attr-defined]
     adapter = LocalTransformersJudgeClient(
-        model_id="Qwen/Qwen3-14B",
+        model_id="Qwen/Qwen3-8B",
         torch_module=fake_torch,
     )
     assert adapter.device == "mps"

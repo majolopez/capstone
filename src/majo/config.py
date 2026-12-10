@@ -58,7 +58,7 @@ class HFConfig(BaseModel):
     embedding_batch_size: int = Field(default=32, ge=1)
     hf_judge_model: str = "Qwen/Qwen3-235B-A22B-Instruct-2507"
     judge_backend: Literal["hf_inference", "local_vllm", "local_transformers"] = "hf_inference"
-    local_judge_model: str = "Qwen/Qwen3-14B"
+    local_judge_model: str = "Qwen/Qwen3-8B"
     hf_provider: str = "auto"
     judge_temperature: float = Field(default=0.0, ge=0.0, le=2.0)
     judge_max_tokens: int = Field(default=512, ge=32)

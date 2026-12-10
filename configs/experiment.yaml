@@ -40,7 +40,7 @@ hf:
   embedding_batch_size: 32
   hf_judge_model: "Qwen/Qwen3-235B-A22B-Instruct-2507"
   judge_backend: "hf_inference"
-  local_judge_model: "Qwen/Qwen3-14B"
+  local_judge_model: "Qwen/Qwen3-8B"
   hf_provider: "auto"
   judge_temperature: 0.0
   judge_max_tokens: 512

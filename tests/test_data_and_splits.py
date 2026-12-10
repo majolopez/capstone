@@ -41,7 +41,7 @@ def test_load_default_experiment_config() -> None:
     assert cfg.embedding_backend == "hf_inference"
     assert cfg.hf_judge_model == "Qwen/Qwen3-235B-A22B-Instruct-2507"
     assert cfg.judge_backend == "hf_inference"
-    assert cfg.local_judge_model == "Qwen/Qwen3-14B"
+    assert cfg.local_judge_model == "Qwen/Qwen3-8B"
     assert cfg.hf_provider == "auto"
     assert cfg.judge_temperature == 0.0
     assert cfg.judge_max_tokens == 512
