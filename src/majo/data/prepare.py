@@ -92,11 +92,17 @@ def prepare_dataset(
     excluded_tutors = set(config.dataset.excluded_tutors)
     records: list[dict[str, str]] = []
     skipped_tutors: dict[str, int] = {}
+    seen_conversations: dict[str, int] = {}
 
     for conv in conversations:
         conversation_id = _clean_text(conv.get("conversation_id"))
         if not conversation_id:
             raise ValueError("Encountered conversation entry with empty conversation_id.")
+
+        # Raw MRBench repeats a few conversation_ids with distinct responses/annotations.
+        occurrence = seen_conversations.get(conversation_id, 0)
+        seen_conversations[conversation_id] = occurrence + 1
+        row_prefix = conversation_id if occurrence == 0 else f"{conversation_id}#{occurrence}"
 
         data_source = _clean_text(conv.get("Data"))
         topic = _clean_text(conv.get("Topic"))
@@ -119,7 +125,7 @@ def prepare_dataset(
 
             records.append(
                 {
-                    "row_id": f"{conversation_id}__{tutor_id}",
+                    "row_id": f"{row_prefix}__{tutor_id}",
                     "conversation_id": conversation_id,
                     "data_source": data_source,
                     "topic": topic,
@@ -143,7 +149,7 @@ def prepare_dataset(
         raise ValueError("No valid AI tutor records were extracted from raw MRBench JSON.")
 
     df = pd.DataFrame.from_records(records, columns=PROCESSED_COLUMNS)
-    df = df.sort_values(["conversation_id", "tutor_id"], kind="mergesort").reset_index(drop=True)
+    df = df.sort_values(["conversation_id", "row_id"], kind="mergesort").reset_index(drop=True)
 
     if df["row_id"].duplicated().any():
         dup_count = int(df["row_id"].duplicated().sum())
