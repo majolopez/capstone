@@ -18,7 +18,12 @@ import numpy as np
 import pandas as pd
 
 from majo.config import ExperimentConfig, load_config
-from majo.methods.base import LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME, UNSEEN_REGIME
+from majo.methods.base import (
+    LOFO_OVERLAP_REGIME,
+    LOFO_STRICT_REGIME,
+    UNSEEN_REGIME,
+    prediction_path,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -182,6 +187,59 @@ def _is_significantly_best(
     return True
 
 
+def _require_json(path: Path) -> dict[str, Any]:
+    if not path.exists():
+        raise FileNotFoundError(f"Report requires saved artifact that is missing: {path}")
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+def _validate_report_inputs(
+    config: ExperimentConfig,
+    pred_dir: Path,
+    dataset_df: pd.DataFrame,
+    eval_frames: list[pd.DataFrame],
+) -> None:
+    """Fail loudly if any regime shown in the report lacks a complete prediction file set."""
+    regimes = set(config.regimes)
+    for frame in eval_frames:
+        if "regime" in frame.columns:
+            regimes.update(str(r) for r in frame["regime"].dropna().unique())
+
+    expected_rows = set(dataset_df["row_id"].astype(str))
+    problems: list[str] = []
+    for regime in sorted(regimes):
+        for method in config.methods:
+            for task in config.tasks:
+                path = prediction_path(pred_dir, method, regime, task)
+                if not path.exists():
+                    problems.append(f"missing prediction file: {path}")
+                    continue
+                pred = pd.read_parquet(path, columns=["row_id", "regime"])
+                if set(pred["regime"].astype(str)) != {regime}:
+                    problems.append(f"{path.name}: regime column is not '{regime}'")
+                if len(pred) != len(expected_rows) or set(pred["row_id"].astype(str)) != expected_rows:
+                    problems.append(
+                        f"{path.name}: has {len(pred)} rows, expected each of the "
+                        f"{len(expected_rows)} dataset rows exactly once"
+                    )
+    if problems:
+        raise FileNotFoundError(
+            "Report inputs are inconsistent with saved prediction artifacts:\n  - "
+            + "\n  - ".join(problems)
+        )
+
+    overall_regimes = (
+        set(eval_frames[0]["regime"].unique()) if eval_frames and not eval_frames[0].empty else set()
+    )
+    absent = sorted(set(config.regimes) - overall_regimes)
+    if absent:
+        raise ValueError(
+            f"Regimes {absent} have prediction files but no rows in overall_metrics.csv; "
+            "re-run the evaluate stage."
+        )
+
+
 def generate_report(config: ExperimentConfig) -> Path:
     """Build the English Markdown evaluation report from evaluation and figure artifacts."""
     eval_dir = Path(config.paths.evaluation_dir)
@@ -203,13 +261,22 @@ def generate_report(config: ExperimentConfig) -> Path:
     with open(eval_dir / "error_analysis_summary.json", encoding="utf-8") as f:
         error_summary = json.load(f)
 
-    judge_stats = _load_optional_json(pred_dir / "llm_judge_run_stats.json")
-    tfidf_summary = _load_optional_json(pred_dir / "tfidf_tuning_summary.json")
-    emb_summary = _load_optional_json(pred_dir / "embeddings_tuning_summary.json")
-    splits_data = _load_optional_json(Path(config.splits_path))
+    judge_stats = _require_json(pred_dir / "llm_judge_run_stats.json")
+    tfidf_summary = _require_json(pred_dir / "tfidf_tuning_summary.json")
+    emb_summary = _require_json(pred_dir / "embeddings_tuning_summary.json")
+    splits_data = _require_json(Path(config.splits_path))
 
-    # Every configuration value below comes from run artifacts, never from hardcoded defaults.
-    judge_info = judge_stats or {}
+    _validate_report_inputs(
+        config,
+        pred_dir,
+        dataset_df,
+        [overall_df, per_class_df, per_family_df, bootstrap_df, paired_df, examples_df],
+    )
+
+    # Every run parameter below comes from saved artifacts, never from config defaults.
+    n_conv_folds = int(splits_data["metadata"]["n_conv_folds"])
+    n_inner_folds = int(tfidf_summary["n_inner_folds"])
+    judge_info = judge_stats
     judge_model = _recorded(judge_info.get("model"))
     judge_backend = _recorded(judge_info.get("backend"))
     judge_provider = _recorded(judge_info.get("provider"))
@@ -456,9 +523,9 @@ def generate_report(config: ExperimentConfig) -> Path:
     )
 
     # 3. Experimental Protocol
-    split_meta = (splits_data or {}).get("metadata", {})
-    n_lofo_folds = int(split_meta.get("n_lofo_folds", n_families))
-    n_strict_folds = int(split_meta.get("n_lofo_strict_folds", n_families * config.n_conv_folds))
+    split_meta = splits_data["metadata"]
+    n_lofo_folds = int(split_meta["n_lofo_folds"])
+    n_strict_folds = int(split_meta["n_lofo_strict_folds"])
     sections.append(
         "\n".join(
             [
@@ -483,24 +550,24 @@ def generate_report(config: ExperimentConfig) -> Path:
                 "",
                 "### Leakage Prevention & Uncertainty Protocol",
                 "",
-                f"- **Unseen Conversations (`unseen_conversations`):** {config.n_conv_folds}-fold cross-validation "
+                f"- **Unseen Conversations (`unseen_conversations`):** {n_conv_folds}-fold cross-validation "
                 "grouped strictly by `conversation_id`, ensuring zero conversation overlap between train and test folds.",
                 f"- **LOFO with Conversation Overlap (`lofo_with_conversation_overlap`):** {n_lofo_folds}-fold "
                 "evaluation holding out one entire AI tutor family at a time (including both `Llama318B` and "
                 "`Llama31405B` together for `meta`). The held-out family is excluded from training, "
-                f"TF-IDF vocabulary fitting, feature scaling, and inner {config.n_inner_folds}-fold "
+                f"TF-IDF vocabulary fitting, feature scaling, and inner {n_inner_folds}-fold "
                 "conversation-grouped hyperparameter tuning. **However, every MRBench conversation contains "
                 "responses from all tutors, so test conversations still appear in training through the other "
                 "families.** With `input_mode=with_context` the model sees the same conversation context at "
                 "train and test time, which inflates scores. This regime is kept only to quantify that leakage.",
                 f"- **Strict LOFO (`lofo_strict`):** {n_strict_folds} outer splits crossing each held-out family "
-                f"with each of the {config.n_conv_folds} conversation folds of `unseen_conversations` (same seed "
+                f"with each of the {n_conv_folds} conversation folds of `unseen_conversations` (same seed "
                 "and `conversation_id` assignment). For family F and conversation fold k, test = family F rows in "
                 "fold-k conversations and train = all other families' rows in the remaining conversations, so "
                 "train and test share neither conversations nor tutor families. Predictions are concatenated "
                 "across the sub-folds so each response is predicted exactly once. Hyperparameter search, "
                 "vocabulary fitting, and scaling use only the training rows of each outer split "
-                f"(inner {config.n_inner_folds}-fold CV grouped by `conversation_id`).",
+                f"(inner {n_inner_folds}-fold CV grouped by `conversation_id`).",
                 f"- **Clustered Uncertainty Quantification:** All 95% confidence intervals and paired method "
                 f"comparisons use **conversation-clustered bootstrap resampling** ({n_boot} replicates, "
                 f"seed={boot_seed}), resampling entire `conversation_id` clusters with replacement rather "
@@ -689,8 +756,14 @@ def generate_report(config: ExperimentConfig) -> Path:
                 index="tutor_family", columns="method", values="macro_f1", aggfunc="mean"
             )
             cols = [m for m in METHOD_ORDER if m in piv.columns]
+            # Prevalence and support flags describe `revealing_answer` positives only.
+            with_prevalence = task == "revealing_answer"
             rows_pf = []
             for fam in sorted(piv.index.tolist()):
+                f1_cells = [_fmt_float(piv.loc[fam, c]) for c in cols]
+                if not with_prevalence:
+                    rows_pf.append([str(fam)] + f1_cells)
+                    continue
                 if fam in family_stats.index:
                     stats_row = family_stats.loc[fam]
                     prev_cell = (
@@ -702,22 +775,19 @@ def generate_report(config: ExperimentConfig) -> Path:
                 else:
                     prev_cell, low = "—", False
                 flag = f"Low support (<{LOW_SUPPORT_MIN_POSITIVES} positives)" if low else "—"
-                rows_pf.append(
-                    [str(fam), prev_cell, flag] + [_fmt_float(piv.loc[fam, c]) for c in cols]
-                )
+                rows_pf.append([str(fam), prev_cell, flag] + f1_cells)
             pf_tables.append(
                 f"**{TASK_DISPLAY.get(task, task)} — {REGIME_DISPLAY.get(regime, regime)}: "
                 "Macro-F1 by Held-Out Family:**\n"
             )
+            headers = ["Held-Out Family"]
+            if with_prevalence:
+                headers += ["Revealing=Yes Prevalence", "Support Flag"]
             pf_tables.append(
-                _md_table(
-                    ["Held-Out Family", "Revealing=Yes Prevalence", "Support Flag"]
-                    + [METHOD_SHORT.get(c, c) for c in cols],
-                    rows_pf,
-                )
+                _md_table(headers + [METHOD_SHORT.get(c, c) for c in cols], rows_pf)
             )
             pf_tables.append("")
-    if pf_tables:
+    if low_support_families or any("Revealing=Yes Prevalence" in t for t in pf_tables):
         pf_tables.append(
             "_Revealing=Yes prevalence is the share of a family's responses labeled `Yes` for "
             f"`revealing_answer` (n = positive cases). Families with fewer than {LOW_SUPPORT_MIN_POSITIVES} "

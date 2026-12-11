@@ -548,6 +548,7 @@ def fit_predict_embeddings_fold(
             "regime": regime,
             "task": task,
             "fold_id": fold_id,
+            "held_out_family": held_out_family,
             "row_id": test_df["row_id"].to_numpy(),
             "conversation_id": test_df["conversation_id"].to_numpy(),
             "tutor_id": test_df["tutor_id"].to_numpy(),

@@ -101,6 +101,11 @@ def _make_synthetic_predictions(
             "regime": regime,
             "task": task,
             "fold_id": fold_ids,
+            "held_out_family": (
+                df["tutor_family"].astype(str).to_numpy()
+                if regime in ("lofo_with_conversation_overlap", "lofo_strict")
+                else None
+            ),
             "row_id": df["row_id"].astype(str).to_numpy(),
             "conversation_id": df["conversation_id"].astype(str).to_numpy(),
             "tutor_id": df["tutor_id"].astype(str).to_numpy(),
@@ -431,11 +436,16 @@ def test_error_analysis_cooccurrence_subtypes_and_examples(
 def test_full_evaluation_figures_report_and_cli(
     tmp_config: ExperimentConfig,
     prepared_df: pd.DataFrame,
+    prepared_splits: dict[str, Any],
 ) -> None:
     _populate_all_predictions(tmp_config, prepared_df)
 
     # Run metadata that the report must read instead of config defaults
     pred_dir = tmp_config.paths.predictions_dir
+    (pred_dir / "tfidf_tuning_summary.json").write_text(
+        json.dumps({"input_mode": "with_context", "n_inner_folds": 3, "folds": []}),
+        encoding="utf-8",
+    )
     (pred_dir / "llm_judge_run_stats.json").write_text(
         json.dumps(
             {
@@ -511,6 +521,21 @@ def test_full_evaluation_figures_report_and_cli(
     assert "backend: `local`" in text
     assert "`test-org/actual-embedder`" in text
     assert "(50 replicates" in text
+
+    # Prevalence/support columns belong only to the revealing_answer per-family tables
+    for block in text.split("**"):
+        if block.startswith("Providing Guidance (3-Class Ordinal) —"):
+            table = text.split(block, 1)[1].split("\n\n", 2)[1]
+            assert "Revealing=Yes Prevalence" not in table
+        if block.startswith("Revealing the Answer (Binary) —") and "LOFO" in block:
+            table = text.split(block, 1)[1].split("\n\n", 2)[1]
+            assert "Revealing=Yes Prevalence" in table
+
+    # A regime shown in the report without its prediction file must fail loudly
+    prediction_path(pred_dir, "tfidf", "lofo_strict", "revealing_answer").unlink()
+    with pytest.raises(FileNotFoundError, match="lofo_strict_revealing_answer"):
+        generate_report(tmp_config)
+    _populate_all_predictions(tmp_config, prepared_df)
 
     # 4. Verify CLI entrypoints (`metrics`, `figures`, `report`)
     metrics_main(["--config", str(cfg_yaml), "--n-bootstrap", "30"])

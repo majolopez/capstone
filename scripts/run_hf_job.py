@@ -119,6 +119,7 @@ def build_stage_signature(config: ExperimentConfig, plan: dict[str, Any], stage:
         return {
             "input_mode": plan["input_mode"],
             "seed": config.seed,
+            "regimes": list(config.regimes),
         }
     if stage == "embeddings":
         return {
@@ -127,6 +128,7 @@ def build_stage_signature(config: ExperimentConfig, plan: dict[str, Any], stage:
             "embedding_model": plan["embedding_model"],
             "limit": plan["limit"],
             "seed": config.seed,
+            "regimes": list(config.regimes),
         }
     if stage == "llm_judge":
         return {
@@ -134,6 +136,7 @@ def build_stage_signature(config: ExperimentConfig, plan: dict[str, Any], stage:
             "judge_backend": plan["judge_backend"],
             "judge_model": plan["judge_model"],
             "limit": plan["limit"],
+            "regimes": list(config.regimes),
         }
     # evaluate, figures, report depend on the complete run signature
     return {

@@ -1258,6 +1258,7 @@ def _project_predictions_to_regime(
 
     for fold in regime_folds:
         fold_id = str(fold["fold_id"])
+        held_out_family = fold.get("held_out_family")
         for row_id in fold["test_row_ids"]:
             rid = str(row_id)
             if rid not in records_by_row_id or rid not in row_lookup.index:
@@ -1283,6 +1284,7 @@ def _project_predictions_to_regime(
                     "regime": regime,
                     "task": task,
                     "fold_id": fold_id,
+                    "held_out_family": held_out_family,
                     "row_id": rid,
                     "conversation_id": str(data_row["conversation_id"]),
                     "tutor_id": str(data_row["tutor_id"]),
@@ -1361,6 +1363,11 @@ def _reuse_existing_predictions(
             for fold in splits[regime]
             for rid in fold["test_row_ids"]
         }
+        family_by_row = {
+            str(rid): fold.get("held_out_family")
+            for fold in splits[regime]
+            for rid in fold["test_row_ids"]
+        }
         pred_df = pd.read_parquet(_path(source_regime, task)).copy()
         pred_df["row_id"] = pred_df["row_id"].astype(str)
         pred_df = pred_df[pred_df["row_id"].isin(fold_by_row)].copy()
@@ -1368,6 +1375,7 @@ def _reuse_existing_predictions(
             raise ValueError(f"Splits for regime '{regime}' do not cover all judged rows.")
         pred_df["regime"] = regime
         pred_df["fold_id"] = pred_df["row_id"].map(fold_by_row)
+        pred_df["held_out_family"] = pred_df["row_id"].map(family_by_row)
         pred_df = pred_df.sort_values("row_id", kind="mergesort").reset_index(drop=True)
         validate_predictions(pred_df, task)
         out_path = _path(regime, task)

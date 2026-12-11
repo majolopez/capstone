@@ -422,6 +422,27 @@ def test_signature_change_invalidates_affected_checkpoints(
     assert res_mode["skipped_stages"] == ["download", "prepare", "splits"]
 
 
+def test_adding_a_regime_invalidates_split_training_and_evaluation_stages(
+    tmp_config: ExperimentConfig,
+) -> None:
+    mod = _load_run_hf_job_module()
+    plan = mod.resolve_runtime_plan(
+        tmp_config,
+        embedding_backend="local",
+        judge_backend="local_vllm",
+        judge_model="Qwen/Qwen3-8B",
+        input_mode="with_context",
+    )
+    stages = ("splits", "tfidf", "embeddings", "llm_judge", "evaluate", "figures", "report")
+    before = {s: mod.build_stage_signature(tmp_config, plan, s) for s in stages}
+    for stage in stages:
+        assert before[stage]["regimes"] == list(tmp_config.regimes)
+
+    fewer = tmp_config.model_copy(update={"regimes": tmp_config.regimes[:-1]})
+    for stage in stages:
+        assert mod.build_stage_signature(fewer, plan, stage) != before[stage]
+
+
 def test_mocked_hub_checkpoint_pull_and_midrun_sync(
     tmp_config: ExperimentConfig,
     prepared_df: Any,

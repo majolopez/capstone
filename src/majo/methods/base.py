@@ -14,6 +14,7 @@ LOFO_OVERLAP_REGIME = "lofo_with_conversation_overlap"
 # Family x conversation cross-split: no shared conversation or family between train and test.
 LOFO_STRICT_REGIME = "lofo_strict"
 REGIMES: tuple[str, ...] = (UNSEEN_REGIME, LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME)
+LOFO_REGIMES: tuple[str, ...] = (LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME)
 METHODS: tuple[str, ...] = ("tfidf", "embeddings", "llm_judge")
 
 TASK_LABELS: dict[str, list[str]] = {
@@ -32,6 +33,7 @@ PREDICTION_COLUMNS: list[str] = [
     "regime",
     "task",
     "fold_id",
+    "held_out_family",
     "row_id",
     "conversation_id",
     "tutor_id",
@@ -97,9 +99,14 @@ def validate_predictions(df: pd.DataFrame, task: str) -> pd.DataFrame:
     """Validate prediction dataframe schema, labels, uniqueness, and probabilities.
 
     Returns a copy with columns ordered according to `PREDICTION_COLUMNS`.
+    Legacy files without `held_out_family` are backfilled from `tutor_family` for LOFO regimes.
     """
     if task not in TASK_LABELS:
         raise ValueError(f"Unknown task={task!r}. Expected one of {sorted(TASK_LABELS)}.")
+
+    if "held_out_family" not in df.columns and {"regime", "tutor_family"} <= set(df.columns):
+        df = df.copy()
+        df["held_out_family"] = df["tutor_family"].where(df["regime"].isin(LOFO_REGIMES))
 
     missing = [col for col in PREDICTION_COLUMNS if col not in df.columns]
     if missing:
@@ -109,6 +116,16 @@ def validate_predictions(df: pd.DataFrame, task: str) -> pd.DataFrame:
         raise ValueError("Prediction dataframe must not be empty.")
 
     validated = df[PREDICTION_COLUMNS].copy()
+
+    # In LOFO regimes the test family is the held-out family; elsewhere nothing is held out.
+    is_lofo = validated["regime"].isin(LOFO_REGIMES)
+    lofo_mismatch = validated.loc[is_lofo, "held_out_family"].astype(str) != validated.loc[
+        is_lofo, "tutor_family"
+    ].astype(str)
+    if validated.loc[is_lofo, "held_out_family"].isna().any() or lofo_mismatch.any():
+        raise ValueError("held_out_family must equal tutor_family for every LOFO prediction row.")
+    if validated.loc[~is_lofo, "held_out_family"].notna().any():
+        raise ValueError("held_out_family must be null outside LOFO regimes.")
 
     # Check non-nullness of identifier and label columns
     required_non_null = [

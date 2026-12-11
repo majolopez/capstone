@@ -163,6 +163,13 @@ def test_tfidf_end_to_end_both_regimes_and_tasks(
     )
     assert strict_pred["row_id"].is_unique
     assert strict_pred["fold_id"].str.startswith("lofo_strict_").all()
+    assert (strict_pred["held_out_family"] == strict_pred["tutor_family"]).all()
+    unseen_pred = pd.read_parquet(
+        prediction_path(
+            tmp_config.paths.predictions_dir, "tfidf", "unseen_conversations", "revealing_answer"
+        )
+    )
+    assert unseen_pred["held_out_family"].isna().all()
 
 
 def test_tfidf_response_only_input_mode(
