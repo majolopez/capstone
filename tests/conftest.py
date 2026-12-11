@@ -237,5 +237,5 @@ def prepared_splits(
     tmp_config: ExperimentConfig,
     prepared_df: pd.DataFrame,
 ) -> dict[str, Any]:
-    """Generate and persist unseen_conversations and lofo_tutor_families splits."""
+    """Generate and persist unseen_conversations and lofo_with_conversation_overlap splits."""
     return create_splits(tmp_config, df=prepared_df)

@@ -36,7 +36,7 @@ from majo.methods.base import (
 )
 from majo.reporting.figures import generate_figures
 from majo.reporting.figures import main as figures_main
-from majo.reporting.report import generate_report
+from majo.reporting.report import _is_significantly_best, generate_report
 from majo.reporting.report import main as report_main
 
 
@@ -89,7 +89,9 @@ def _make_synthetic_predictions(
 
     fold_ids = (
         [f"lofo_{fam}" for fam in df["tutor_family"].astype(str)]
-        if regime == "lofo_tutor_families"
+        if regime == "lofo_with_conversation_overlap"
+        else [f"lofo_strict_{fam}_conv{i % 5}" for i, fam in enumerate(df["tutor_family"].astype(str))]
+        if regime == "lofo_strict"
         else [f"conv_fold_{i % 5}" for i in range(n)]
     )
 
@@ -120,14 +122,17 @@ def _make_synthetic_predictions(
 
 
 def _populate_all_predictions(config: ExperimentConfig, df: pd.DataFrame) -> None:
-    """Save 12 realistic synthetic prediction parquets (3 methods x 2 regimes x 2 tasks)."""
+    """Save 18 realistic synthetic prediction parquets (3 methods x 3 regimes x 2 tasks)."""
     err_rates = {
         ("tfidf", "unseen_conversations"): 0.25,
-        ("tfidf", "lofo_tutor_families"): 0.34,
+        ("tfidf", "lofo_with_conversation_overlap"): 0.34,
+        ("tfidf", "lofo_strict"): 0.38,
         ("embeddings", "unseen_conversations"): 0.16,
-        ("embeddings", "lofo_tutor_families"): 0.22,
+        ("embeddings", "lofo_with_conversation_overlap"): 0.22,
+        ("embeddings", "lofo_strict"): 0.27,
         ("llm_judge", "unseen_conversations"): 0.12,
-        ("llm_judge", "lofo_tutor_families"): 0.12,
+        ("llm_judge", "lofo_with_conversation_overlap"): 0.12,
+        ("llm_judge", "lofo_strict"): 0.12,
     }
     seed = 100
     for method in METHODS:
@@ -151,7 +156,7 @@ def test_slice_metrics_match_sklearn_and_calibration(prepared_df: pd.DataFrame) 
     pred_guid = _make_synthetic_predictions(
         prepared_df,
         method="embeddings",
-        regime="lofo_tutor_families",
+        regime="lofo_with_conversation_overlap",
         task="providing_guidance",
         error_rate=0.2,
         seed=7,
@@ -186,7 +191,7 @@ def test_slice_metrics_match_sklearn_and_calibration(prepared_df: pd.DataFrame) 
     pred_judge = _make_synthetic_predictions(
         prepared_df,
         method="llm_judge",
-        regime="lofo_tutor_families",
+        regime="lofo_with_conversation_overlap",
         task="revealing_answer",
         error_rate=0.15,
         seed=8,
@@ -206,7 +211,7 @@ def test_cluster_bootstrap_matches_naive_conversation_resampling_and_is_determin
     pred_df = _make_synthetic_predictions(
         prepared_df,
         method="tfidf",
-        regime="lofo_tutor_families",
+        regime="lofo_with_conversation_overlap",
         task="providing_guidance",
         error_rate=0.28,
         seed=11,
@@ -295,7 +300,7 @@ def test_paired_cluster_bootstrap_significance_and_identity(prepared_df: pd.Data
     df_good = _make_synthetic_predictions(
         prepared_df,
         method="llm_judge",
-        regime="lofo_tutor_families",
+        regime="lofo_with_conversation_overlap",
         task="revealing_answer",
         error_rate=0.02,
         seed=21,
@@ -304,7 +309,7 @@ def test_paired_cluster_bootstrap_significance_and_identity(prepared_df: pd.Data
     df_weak = _make_synthetic_predictions(
         prepared_df,
         method="tfidf",
-        regime="lofo_tutor_families",
+        regime="lofo_with_conversation_overlap",
         task="revealing_answer",
         error_rate=0.45,
         seed=22,
@@ -331,6 +336,39 @@ def test_paired_cluster_bootstrap_significance_and_identity(prepared_df: pd.Data
     assert same["p_value"] == pytest.approx(1.0, abs=1e-12)
 
 
+def test_best_method_claim_requires_significance_against_every_other_method() -> None:
+    regime_df = pd.DataFrame({"method": ["tfidf", "embeddings", "llm_judge"]})
+
+    def pair(a: str, b: str, delta: float, sig: bool) -> dict[str, Any]:
+        return {
+            "regime": "lofo_strict",
+            "task": "revealing_answer",
+            "method_a": a,
+            "method_b": b,
+            "delta": delta,
+            "significant_95": sig,
+        }
+
+    all_sig = pd.DataFrame(
+        [pair("llm_judge", "tfidf", 0.1, True), pair("embeddings", "llm_judge", -0.1, True)]
+    )
+    assert _is_significantly_best(all_sig, regime_df, "lofo_strict", "revealing_answer", "llm_judge")
+
+    one_not_sig = pd.DataFrame(
+        [pair("llm_judge", "tfidf", 0.1, True), pair("llm_judge", "embeddings", 0.05, False)]
+    )
+    assert not _is_significantly_best(
+        one_not_sig, regime_df, "lofo_strict", "revealing_answer", "llm_judge"
+    )
+    # Missing pairwise comparison or empty table never supports a "best" claim
+    assert not _is_significantly_best(
+        all_sig.iloc[:1], regime_df, "lofo_strict", "revealing_answer", "llm_judge"
+    )
+    assert not _is_significantly_best(
+        pd.DataFrame(), regime_df, "lofo_strict", "revealing_answer", "llm_judge"
+    )
+
+
 def test_metrics_from_confusion_matrix_handles_empty_matrix() -> None:
     cm = np.zeros((2, 2), dtype=np.int64)
     out = metrics_from_confusion_matrix(cm, labels=["No", "Yes"], compute_qwk=False)
@@ -343,19 +381,19 @@ def test_error_analysis_cooccurrence_subtypes_and_examples(
     prepared_df: pd.DataFrame,
 ) -> None:
     preds = {
-        ("tfidf", "lofo_tutor_families", "revealing_answer"): _make_synthetic_predictions(
+        ("tfidf", "lofo_with_conversation_overlap", "revealing_answer"): _make_synthetic_predictions(
             prepared_df,
             method="tfidf",
-            regime="lofo_tutor_families",
+            regime="lofo_with_conversation_overlap",
             task="revealing_answer",
             error_rate=0.3,
             seed=31,
             probabilistic=True,
         ),
-        ("llm_judge", "lofo_tutor_families", "revealing_answer"): _make_synthetic_predictions(
+        ("llm_judge", "lofo_with_conversation_overlap", "revealing_answer"): _make_synthetic_predictions(
             prepared_df,
             method="llm_judge",
-            regime="lofo_tutor_families",
+            regime="lofo_with_conversation_overlap",
             task="revealing_answer",
             error_rate=0.15,
             seed=32,
@@ -396,6 +434,31 @@ def test_full_evaluation_figures_report_and_cli(
 ) -> None:
     _populate_all_predictions(tmp_config, prepared_df)
 
+    # Run metadata that the report must read instead of config defaults
+    pred_dir = tmp_config.paths.predictions_dir
+    (pred_dir / "llm_judge_run_stats.json").write_text(
+        json.dumps(
+            {
+                "model": "test-org/actual-judge-model",
+                "backend": "local_vllm",
+                "provider": "local_vllm",
+                "temperature": 0.0,
+                "prompt_hash": "abc123",
+                "total_rows": len(prepared_df),
+            }
+        ),
+        encoding="utf-8",
+    )
+    (pred_dir / "embeddings_tuning_summary.json").write_text(
+        json.dumps(
+            {
+                "input_mode": "with_context",
+                "embedding_extraction": {"backend": "local", "model_name": "test-org/actual-embedder"},
+            }
+        ),
+        encoding="utf-8",
+    )
+
     # Write a standalone YAML config pointing to tmp_path so we can test the CLI entrypoints too
     cfg_yaml = tmp_config.paths.data_processed.parent / "test_experiment.yaml"
     cfg_dict: dict[str, Any] = json.loads(tmp_config.model_dump_json())
@@ -403,8 +466,8 @@ def test_full_evaluation_figures_report_and_cli(
 
     # 1. Run via library API
     eval_res = run_evaluation(tmp_config, dataset_df=prepared_df)
-    assert len(eval_res["overall_metrics"]) == 12
-    assert len(eval_res["paired_comparisons"]) == 12
+    assert len(eval_res["overall_metrics"]) == 18
+    assert len(eval_res["paired_comparisons"]) == 18
     assert eval_res["per_family_metrics"]["tutor_family"].nunique() == 6
 
     # 2. Generate figures
@@ -438,6 +501,16 @@ def test_full_evaluation_figures_report_and_cli(
         "cooccurrence_errors.png",
     ):
         assert fig_name in text
+
+    # Strict regime appears in tables, and config values come from run artifacts
+    assert "LOFO Strict (Family × Conversation)" in text
+    assert "Leakage (Overlap − Strict)" in text
+    assert "Revealing=Yes Prevalence" in text
+    assert "`test-org/actual-judge-model`" in text
+    assert "Qwen" not in text
+    assert "backend: `local`" in text
+    assert "`test-org/actual-embedder`" in text
+    assert "(50 replicates" in text
 
     # 4. Verify CLI entrypoints (`metrics`, `figures`, `report`)
     metrics_main(["--config", str(cfg_yaml), "--n-bootstrap", "30"])

@@ -99,7 +99,11 @@ class ExperimentConfig(BaseModel):
     input_mode: Literal["with_context", "response_only"] = "with_context"
     tasks: list[str] = Field(default_factory=lambda: ["revealing_answer", "providing_guidance"])
     regimes: list[str] = Field(
-        default_factory=lambda: ["unseen_conversations", "lofo_tutor_families"]
+        default_factory=lambda: [
+            "unseen_conversations",
+            "lofo_with_conversation_overlap",
+            "lofo_strict",
+        ]
     )
     methods: list[str] = Field(default_factory=lambda: ["tfidf", "embeddings", "llm_judge"])
     dataset: DatasetConfig = Field(default_factory=DatasetConfig)

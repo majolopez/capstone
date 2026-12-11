@@ -113,6 +113,7 @@ def build_stage_signature(config: ExperimentConfig, plan: dict[str, Any], stage:
         return {
             "seed": config.seed,
             "n_conv_folds": config.n_conv_folds,
+            "regimes": list(config.regimes),
         }
     if stage == "tfidf":
         return {
@@ -140,6 +141,7 @@ def build_stage_signature(config: ExperimentConfig, plan: dict[str, Any], stage:
         "embedding_model": plan["embedding_model"],
         "seed": config.seed,
         "n_bootstrap": config.n_bootstrap,
+        "regimes": list(config.regimes),
     }
 
 

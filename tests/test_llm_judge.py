@@ -18,7 +18,9 @@ import yaml
 from majo.config import ExperimentConfig
 from majo.methods.base import (
     PREDICTION_COLUMNS,
+    REGIMES,
     TASK_LABELS,
+    TASKS,
     load_predictions,
     prediction_path,
     validate_predictions,
@@ -511,9 +513,9 @@ def test_cache_resume_and_dual_regime_projection(
     assert persisted_stats["model"] == tmp_config.hf.hf_judge_model
     assert persisted_stats["prompt_hash"] == p_hash
 
-    # Verify all 4 prediction files exist, pass schema validation, and match across regimes
+    # Verify all 6 prediction files exist, pass schema validation, and match across regimes
     loaded: dict[tuple[str, str], pd.DataFrame] = {}
-    for regime in ("unseen_conversations", "lofo_tutor_families"):
+    for regime in REGIMES:
         for task in ("revealing_answer", "providing_guidance"):
             p_path = prediction_path(tmp_config.paths.predictions_dir, "llm_judge", regime, task)
             assert p_path.exists()
@@ -527,11 +529,12 @@ def test_cache_resume_and_dual_regime_projection(
             assert (pred_df["raw_rationale"].str.len() > 0).all()
             loaded[(regime, task)] = pred_df
 
-    # Zero-shot invariance: same row_id gets identical y_pred across both regimes
+    # Zero-shot invariance: same row_id gets identical y_pred across all regimes
     for task in ("revealing_answer", "providing_guidance"):
         df_conv = loaded[("unseen_conversations", task)].set_index("row_id").sort_index()
-        df_lofo = loaded[("lofo_tutor_families", task)].set_index("row_id").sort_index()
-        assert (df_conv["y_pred"] == df_lofo["y_pred"]).all()
+        for regime in REGIMES[1:]:
+            df_other = loaded[(regime, task)].set_index("row_id").sort_index()
+            assert (df_conv["y_pred"] == df_other["y_pred"]).all()
 
     # Run 3: complete cache hit must make ZERO API calls
     stats_cached = run_llm_judge(
@@ -545,6 +548,60 @@ def test_cache_resume_and_dual_regime_projection(
     assert stats_cached["cached_hits"] == total_rows
     assert stats_cached["newly_evaluated_rows"] == 0
     assert stats_cached["api_calls_logical"] == 0
+
+
+def test_missing_regime_predictions_are_rebuilt_without_model_calls(
+    tmp_config: ExperimentConfig,
+    prepared_df: pd.DataFrame,
+    prepared_splits: dict[str, Any],
+) -> None:
+    run_llm_judge(
+        config=tmp_config,
+        df=prepared_df,
+        splits=prepared_splits,
+        client=FakeJudgeClient(),
+        concurrency=1,
+    )
+    pred_dir = tmp_config.paths.predictions_dir
+    before = {
+        task: pd.read_parquet(prediction_path(pred_dir, "llm_judge", "unseen_conversations", task))
+        for task in TASKS
+    }
+
+    # Simulate results produced before `lofo_strict` existed, with the judge cache gone
+    for task in TASKS:
+        prediction_path(pred_dir, "llm_judge", "lofo_strict", task).unlink()
+    rubric = load_rubric(tmp_config.paths.prompt_path)
+    p_hash = compute_prompt_hash(rubric, input_mode=tmp_config.input_mode, separate_tasks=False)
+    get_cache_path(tmp_config.paths.cache_dir, tmp_config.hf.hf_judge_model, p_hash).unlink()
+
+    stats = run_llm_judge(
+        config=tmp_config,
+        df=prepared_df,
+        splits=prepared_splits,
+        client=ExplodingClient(),
+        concurrency=1,
+    )
+    assert stats["reused_from_regime"] == "unseen_conversations"
+    assert stats["newly_evaluated_rows"] == 0
+    assert stats["api_calls_logical"] == 0
+
+    strict_fold_by_row = {
+        rid: fold["fold_id"]
+        for fold in prepared_splits["lofo_strict"]
+        for rid in fold["test_row_ids"]
+    }
+    for task in TASKS:
+        strict = load_predictions(
+            prediction_path(pred_dir, "llm_judge", "lofo_strict", task), validate=True
+        )
+        assert (strict["regime"] == "lofo_strict").all()
+        assert len(strict) == len(prepared_df)
+        assert dict(zip(strict["row_id"], strict["fold_id"], strict=True)) == strict_fold_by_row
+        merged = strict.set_index("row_id")[["y_pred"]].join(
+            before[task].set_index("row_id")[["y_pred"]].rename(columns={"y_pred": "y_pred_orig"})
+        )
+        assert (merged["y_pred"] == merged["y_pred_orig"]).all()
 
 
 def test_separate_tasks_mode(

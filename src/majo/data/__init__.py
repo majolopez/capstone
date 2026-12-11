@@ -3,6 +3,7 @@
 from majo.data.download import download_dataset, download_file
 from majo.data.prepare import PROCESSED_COLUMNS, load_prepared_dataset, prepare_dataset
 from majo.data.splits import (
+    build_lofo_strict_folds,
     build_lofo_tutor_family_folds,
     build_unseen_conversation_folds,
     create_splits,
@@ -13,6 +14,7 @@ from majo.data.splits import (
 
 __all__ = [
     "PROCESSED_COLUMNS",
+    "build_lofo_strict_folds",
     "build_lofo_tutor_family_folds",
     "build_unseen_conversation_folds",
     "create_splits",

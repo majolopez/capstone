@@ -8,7 +8,12 @@ import numpy as np
 import pandas as pd
 
 TASKS: tuple[str, ...] = ("revealing_answer", "providing_guidance")
-REGIMES: tuple[str, ...] = ("unseen_conversations", "lofo_tutor_families")
+UNSEEN_REGIME = "unseen_conversations"
+# LOFO where held-out conversations still appear in training via other tutor families.
+LOFO_OVERLAP_REGIME = "lofo_with_conversation_overlap"
+# Family x conversation cross-split: no shared conversation or family between train and test.
+LOFO_STRICT_REGIME = "lofo_strict"
+REGIMES: tuple[str, ...] = (UNSEEN_REGIME, LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME)
 METHODS: tuple[str, ...] = ("tfidf", "embeddings", "llm_judge")
 
 TASK_LABELS: dict[str, list[str]] = {
@@ -40,6 +45,36 @@ PREDICTION_COLUMNS: list[str] = [
     "input_mode",
     "raw_rationale",
 ]
+
+
+def check_fold_leakage(
+    train_df: pd.DataFrame,
+    test_df: pd.DataFrame,
+    *,
+    regime: str,
+    fold_id: str,
+    held_out_family: str | None = None,
+) -> None:
+    """Raise `ValueError` if an outer train/test split violates its regime's isolation rules."""
+    if not set(train_df["row_id"]).isdisjoint(set(test_df["row_id"])):
+        raise ValueError(f"Row leakage detected in fold {fold_id}")
+
+    if regime in (UNSEEN_REGIME, LOFO_STRICT_REGIME):
+        if not set(train_df["conversation_id"]).isdisjoint(set(test_df["conversation_id"])):
+            raise ValueError(f"Conversation leakage detected in fold {fold_id}")
+
+    if regime in (LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME):
+        train_families = set(train_df["tutor_family"].unique())
+        test_families = set(test_df["tutor_family"].unique())
+        if not train_families.isdisjoint(test_families):
+            raise ValueError(
+                f"Tutor family leakage detected in LOFO fold {fold_id}: "
+                f"{train_families & test_families}"
+            )
+        if held_out_family is not None and held_out_family in train_families:
+            raise ValueError(
+                f"Held-out family '{held_out_family}' present in training data for {fold_id}"
+            )
 
 
 def get_text_column(input_mode: str) -> str:

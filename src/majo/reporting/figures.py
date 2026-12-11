@@ -22,6 +22,7 @@ import pandas as pd
 import seaborn as sns
 
 from majo.config import ExperimentConfig, load_config
+from majo.methods.base import LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME, UNSEEN_REGIME
 
 logger = logging.getLogger(__name__)
 
@@ -36,10 +37,12 @@ METHOD_COLORS = {
     "embeddings": "#E69F00",
     "llm_judge": "#009E73",
 }
-REGIME_ORDER = ["unseen_conversations", "lofo_tutor_families"]
+REGIME_ORDER = [UNSEEN_REGIME, LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME]
+LOFO_REGIMES = [LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME]
 REGIME_LABELS = {
-    "unseen_conversations": "Unseen Conversations",
-    "lofo_tutor_families": "LOFO (Tutor Families)",
+    UNSEEN_REGIME: "Unseen Conversations",
+    LOFO_OVERLAP_REGIME: "LOFO (Conversation Overlap)",
+    LOFO_STRICT_REGIME: "LOFO (Strict)",
 }
 TASK_ORDER = ["revealing_answer", "providing_guidance"]
 TASK_LABELS_PRETTY = {
@@ -82,7 +85,7 @@ def plot_macro_f1_comparison(
     )
     overall_idx = overall_df.set_index(["method", "regime", "task"])
 
-    fig, axes = plt.subplots(1, len(tasks), figsize=(6.2 * len(tasks), 5.0), sharey=True)
+    fig, axes = plt.subplots(1, len(tasks), figsize=(7.4 * len(tasks), 5.0), sharey=True)
     if len(tasks) == 1:
         axes = [axes]
 
@@ -142,7 +145,7 @@ def plot_macro_f1_comparison(
 
         ax.set_title(TASK_LABELS_PRETTY.get(task, task), pad=10)
         ax.set_xticks(x)
-        ax.set_xticklabels([REGIME_LABELS.get(r, r) for r in regimes])
+        ax.set_xticklabels([REGIME_LABELS.get(r, r).replace(" (", "\n(") for r in regimes])
         ax.set_ylim(0.0, 1.12)
         ax.grid(axis="y", linestyle="--", alpha=0.45)
         ax.grid(axis="x", visible=False)
@@ -170,10 +173,12 @@ def plot_lofo_family_heatmap(
     per_family_df: pd.DataFrame,
     output_path: Path,
 ) -> Path:
-    """Heatmap of Macro-F1 by held-out tutor family x method under LOFO."""
+    """Heatmaps of Macro-F1 by held-out tutor family x method for each LOFO regime."""
     _apply_style()
-    lofo_df = per_family_df[per_family_df["regime"] == "lofo_tutor_families"]
+    regimes = [r for r in LOFO_REGIMES if r in per_family_df["regime"].unique()]
+    lofo_df = per_family_df[per_family_df["regime"].isin(regimes)]
     if lofo_df.empty:
+        regimes = sorted(per_family_df["regime"].unique().tolist())
         lofo_df = per_family_df
 
     tasks = [t for t in TASK_ORDER if t in lofo_df["task"].unique()]
@@ -182,12 +187,13 @@ def plot_lofo_family_heatmap(
 
     methods = [m for m in METHOD_ORDER if m in lofo_df["method"].unique()]
 
-    fig, axes = plt.subplots(1, len(tasks), figsize=(6.0 * len(tasks), 5.2))
-    if len(tasks) == 1:
+    panels = [(task, regime) for task in tasks for regime in regimes]
+    fig, axes = plt.subplots(1, len(panels), figsize=(5.4 * len(panels), 5.2))
+    if len(panels) == 1:
         axes = [axes]
 
-    for idx, (ax, task) in enumerate(zip(axes, tasks, strict=True)):
-        sub = lofo_df[lofo_df["task"] == task]
+    for idx, (ax, (task, regime)) in enumerate(zip(axes, panels, strict=True)):
+        sub = lofo_df[(lofo_df["task"] == task) & (lofo_df["regime"] == regime)]
         pivot = sub.pivot_table(
             index="tutor_family",
             columns="method",
@@ -208,10 +214,13 @@ def plot_lofo_family_heatmap(
             cmap="YlGnBu",
             linewidths=0.6,
             linecolor="white",
-            cbar=(idx == len(tasks) - 1),
-            cbar_kws={"label": "Macro-F1"} if idx == len(tasks) - 1 else None,
+            cbar=(idx == len(panels) - 1),
+            cbar_kws={"label": "Macro-F1"} if idx == len(panels) - 1 else None,
         )
-        ax.set_title(f"{TASK_LABELS_PRETTY.get(task, task)} (LOFO)", pad=10)
+        ax.set_title(
+            f"{TASK_LABELS_PRETTY.get(task, task)}\n{REGIME_LABELS.get(regime, regime)}",
+            pad=10,
+        )
         ax.set_xlabel("")
         ax.set_ylabel("Held-Out Tutor Family" if idx == 0 else "")
         ax.tick_params(axis="x", rotation=15)
@@ -219,7 +228,7 @@ def plot_lofo_family_heatmap(
 
     fig.suptitle(
         "Generalization Across Held-Out Tutor Families (LOFO Macro-F1)",
-        y=1.03,
+        y=1.05,
         fontsize=13,
         fontweight="bold",
     )
@@ -233,20 +242,23 @@ def plot_confusion_matrices(
     confusion_data: dict[str, Any],
     output_path: Path,
 ) -> Path:
-    """Side-by-side normalized confusion matrices across methods for LOFO."""
+    """Side-by-side normalized confusion matrices across methods for each LOFO regime."""
     _apply_style()
     entries = confusion_data.get("entries", [])
-    lofo_entries = [e for e in entries if e.get("regime") == "lofo_tutor_families"]
-    regime_title = "LOFO (Tutor Families)"
+    regimes = [r for r in LOFO_REGIMES if any(e.get("regime") == r for e in entries)]
+    lofo_entries = [e for e in entries if e.get("regime") in regimes]
+    regime_title = "LOFO Regimes"
     if not lofo_entries:
         lofo_entries = entries
-        regime_title = "Available Regime"
+        regimes = sorted({e.get("regime") for e in entries})
+        regime_title = "Available Regimes"
 
-    entry_map = {(e["method"], e["task"]): e for e in lofo_entries}
-    tasks = [t for t in TASK_ORDER if any(k[1] == t for k in entry_map)]
-    methods = [m for m in METHOD_ORDER if any(k[0] == m for k in entry_map)]
+    entry_map = {(e["regime"], e["method"], e["task"]): e for e in lofo_entries}
+    tasks = [t for t in TASK_ORDER if any(k[2] == t for k in entry_map)]
+    methods = [m for m in METHOD_ORDER if any(k[1] == m for k in entry_map)]
+    row_keys = [(regime, task) for regime in regimes for task in tasks]
 
-    n_rows = max(len(tasks), 1)
+    n_rows = max(len(row_keys), 1)
     n_cols = max(len(methods), 1)
 
     fig, axes = plt.subplots(
@@ -256,10 +268,10 @@ def plot_confusion_matrices(
         squeeze=False,
     )
 
-    for r_idx, task in enumerate(tasks):
+    for r_idx, (regime, task) in enumerate(row_keys):
         for c_idx, method in enumerate(methods):
             ax = axes[r_idx, c_idx]
-            entry = entry_map.get((method, task))
+            entry = entry_map.get((regime, method, task))
             if entry is None:
                 ax.axis("off")
                 continue
@@ -292,7 +304,10 @@ def plot_confusion_matrices(
             ax.set_yticklabels(short_labels)
             ax.set_xlabel("Predicted Label")
             if c_idx == 0:
-                ax.set_ylabel(f"{TASK_LABELS_PRETTY.get(task, task)}\nTrue Label")
+                ax.set_ylabel(
+                    f"{REGIME_LABELS.get(regime, regime)}\n"
+                    f"{TASK_LABELS_PRETTY.get(task, task)}\nTrue Label"
+                )
             else:
                 ax.set_ylabel("")
             if r_idx == 0:
@@ -325,8 +340,9 @@ def plot_calibration_reliability(
         axes = [axes]
 
     regime_styles = {
-        "unseen_conversations": {"linestyle": "-", "marker": "o", "short": "Unseen Conv"},
-        "lofo_tutor_families": {"linestyle": "--", "marker": "s", "short": "LOFO"},
+        UNSEEN_REGIME: {"linestyle": "-", "marker": "o", "short": "Unseen Conv"},
+        LOFO_OVERLAP_REGIME: {"linestyle": "--", "marker": "s", "short": "LOFO overlap"},
+        LOFO_STRICT_REGIME: {"linestyle": "-.", "marker": "^", "short": "LOFO strict"},
     }
 
     for ax, task in zip(axes, tasks, strict=True):
@@ -375,7 +391,7 @@ def plot_calibration_reliability(
         ax.set_xlim(0.0, 1.02)
         ax.set_ylim(0.0, 1.05)
         ax.grid(True, linestyle="--", alpha=0.4)
-        ax.legend(loc="lower right", fontsize=7.8, frameon=True, framealpha=0.9)
+        ax.legend(loc="lower right", fontsize=6.8, frameon=True, framealpha=0.9)
 
     axes[0].set_ylabel("Empirical Accuracy")
     fig.suptitle(
@@ -424,24 +440,30 @@ def plot_cooccurrence_errors(
         plt.close(fig)
         return output_path
 
-    lofo = cooc_df[cooc_df["regime"] == "lofo_tutor_families"]
-    regime_label = "LOFO (Tutor Families)"
-    if lofo.empty:
-        lofo = cooc_df
-        regime_label = "Available Regime"
+    regimes = [r for r in LOFO_REGIMES if r in cooc_df["regime"].unique()]
+    regime_label = "LOFO Regimes"
+    if not regimes:
+        regimes = sorted(cooc_df["regime"].unique().tolist())
+        regime_label = "Available Regimes"
+    lofo = cooc_df[cooc_df["regime"].isin(regimes)]
 
     tasks = [t for t in TASK_ORDER if t in lofo["task"].unique()] or sorted(lofo["task"].unique())
     methods = [m for m in METHOD_ORDER if m in lofo["method"].unique()]
 
-    fig, axes = plt.subplots(1, len(tasks), figsize=(7.0 * len(tasks), 5.3), sharey=True)
-    if len(tasks) == 1:
-        axes = [axes]
+    fig, axes = plt.subplots(
+        len(regimes),
+        len(tasks),
+        figsize=(7.0 * len(tasks), 5.3 * len(regimes)),
+        sharey=True,
+        squeeze=False,
+    )
 
     n_methods = max(len(methods), 1)
     width = 0.76 / n_methods
 
-    for ax, task in zip(axes, tasks, strict=True):
-        sub = lofo[lofo["task"] == task]
+    panels = [(regime, task) for regime in regimes for task in tasks]
+    for ax, (regime, task) in zip(axes.ravel(), panels, strict=True):
+        sub = lofo[(lofo["task"] == task) & (lofo["regime"] == regime)]
         present_quads = [
             q
             for q in quadrant_order
@@ -499,12 +521,16 @@ def plot_cooccurrence_errors(
         ax.set_xticks(x)
         ax.set_xticklabels(tick_labels, fontsize=8.5)
         ax.set_ylim(0.0, 1.05)
-        ax.set_title(f"{TASK_LABELS_PRETTY.get(task, task)} Error Rate", pad=10)
+        ax.set_title(
+            f"{TASK_LABELS_PRETTY.get(task, task)} Error Rate — {REGIME_LABELS.get(regime, regime)}",
+            pad=10,
+        )
         ax.grid(axis="y", linestyle="--", alpha=0.45)
         ax.grid(axis="x", visible=False)
 
-    axes[0].set_ylabel("Classification Error Rate (1 - Accuracy)")
-    handles, labels = axes[0].get_legend_handles_labels()
+    for row_idx in range(len(regimes)):
+        axes[row_idx, 0].set_ylabel("Classification Error Rate (1 - Accuracy)")
+    handles, labels = axes[0, 0].get_legend_handles_labels()
     if handles:
         fig.legend(
             handles,
@@ -517,7 +543,7 @@ def plot_cooccurrence_errors(
 
     fig.suptitle(
         f"Error Rates Across (Revealing Answer × Providing Guidance) Quadrants — {regime_label}",
-        y=1.08,
+        y=1.04,
         fontsize=12.5,
         fontweight="bold",
     )

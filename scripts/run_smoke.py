@@ -366,7 +366,8 @@ def run_smoke_test() -> dict[str, Any]:
         splits = create_splits(config, df=df)
         _assert_non_empty_file(config.splits_path)
         assert len(splits["unseen_conversations"]) == 5
-        assert len(splits["lofo_tutor_families"]) == 6
+        assert len(splits["lofo_with_conversation_overlap"]) == 6
+        assert len(splits["lofo_strict"]) == 6 * 5
 
         # 3. Method 1: TF-IDF + Logistic Regression (compact grid for fast smoke test)
         run_tfidf(
@@ -412,7 +413,7 @@ def run_smoke_test() -> dict[str, Any]:
         assert judge_stats["parse_failure_rate"] == 0.0
         _assert_non_empty_file(pred_dir / "llm_judge_run_stats.json")
 
-        # Validate all 12 prediction parquets (3 methods x 2 regimes x 2 tasks)
+        # Validate all 18 prediction parquets (3 methods x 3 regimes x 2 tasks)
         for method in METHODS:
             for regime in REGIMES:
                 for task in TASKS:
@@ -441,10 +442,10 @@ def run_smoke_test() -> dict[str, Any]:
             _assert_non_empty_file(eval_dir / fname)
 
         overall_df = pd.read_csv(eval_dir / "overall_metrics.csv")
-        assert len(overall_df) == 12, f"Expected 12 overall metric rows, got {len(overall_df)}"
+        assert len(overall_df) == 18, f"Expected 18 overall metric rows, got {len(overall_df)}"
         paired_df = pd.read_csv(eval_dir / "paired_comparisons.csv")
-        assert len(paired_df) == 12, (
-            f"Expected 12 paired comparison rows (3 pairs x 2 regimes x 2 tasks), got {len(paired_df)}"
+        assert len(paired_df) == 18, (
+            f"Expected 18 paired comparison rows (3 pairs x 3 regimes x 2 tasks), got {len(paired_df)}"
         )
 
         # 7. Figures

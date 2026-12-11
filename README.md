@@ -39,7 +39,8 @@ A response may **both** provide pedagogical guidance and reveal the final answer
 ## Methodological Guarantees
 
 - **Zero conversation leakage (`unseen_conversations`)**: 5-fold cross-validation grouped strictly by `conversation_id`. All 7 tutor responses belonging to a conversation are assigned together to either train or test.
-- **Strict Leave-One-Family-Out (`lofo_tutor_families`)**: 6 folds, each holding out an entire tutor family (e.g., both `Llama318B` and `Llama31405B` are held out together under `meta`). For supervised methods, the held-out family is excluded from training, vectorization/feature scaling, **and** inner cross-validation hyperparameter tuning.
+- **LOFO with conversation overlap (`lofo_with_conversation_overlap`)**: 6 folds, each holding out an entire tutor family (e.g., both `Llama318B` and `Llama31405B` are held out together under `meta`). The held-out family is excluded from training, vectorization/feature scaling, and inner-CV tuning, **but every conversation contains responses from all tutors, so 100% of test conversations also appear in training**. With `input_mode=with_context` this leaks conversation context and inflates scores; the regime is kept only to quantify that leakage.
+- **Strict LOFO (`lofo_strict`)**: 6 families x 5 conversation folds = 30 outer splits, reusing the `unseen_conversations` folds (same seed and conversation assignment). For family F and conversation fold k, test = family-F rows in fold-k conversations and train = other families' rows in the remaining conversations, so train and test share neither conversations nor tutor families. Each response is predicted exactly once. Hyperparameter search, TF-IDF vocabulary, and scaling use only the training rows of each outer split. It trains on fewer rows (~900 vs ~1,100), so part of any drop may come from less training data. The zero-shot LLM judge has no training, so its predictions are identical across regimes.
 - **Conversation-clustered uncertainty quantification**: All 95% bootstrap confidence intervals and paired method significance tests resample **`conversation_id` clusters** with replacement rather than individual rows, accounting for within-conversation correlation across the 7 tutors.
 - **Outside-family LLM judge**: The default judges (`Qwen/Qwen3-235B-A22B-Instruct-2507` for HF Inference Providers and `Qwen/Qwen3-8B` for local GPU runs, Qwen/Alibaba family) do not overlap with any of the 6 MRBench AI tutor families.
 - **Interpretive boundaries & limitations**:
@@ -91,7 +92,7 @@ make data
 This runs `fetch -> prepare -> splits`, creating:
 - `data/raw/MRBench_V1.json` and `data/raw/Pedagogical_Ability_Assessment_Human_Evaluation_Guideline.pdf`
 - `data/processed/mrbench_v1.parquet` (1,344 AI tutor rows)
-- `data/processed/splits.json` (5 `unseen_conversations` folds + 6 `lofo_tutor_families` folds)
+- `data/processed/splits.json` (5 `unseen_conversations` folds + 6 `lofo_with_conversation_overlap` folds + 30 `lofo_strict` outer splits)
 
 ### 3. Dry-Run & Partial Sanity Checks Before Full Inference
 
@@ -212,8 +213,8 @@ make run-gpu JUDGE_BACKEND=local_transformers LIMIT=20
 | `make prepare` | Build `data/processed/mrbench_v1.parquet` |
 | `make splits` | Build `data/processed/splits.json` |
 | `make data` | Run `fetch`, `prepare`, and `splits` |
-| `make run-tfidf` | Train and evaluate TF-IDF + Logistic Regression across both regimes & tasks |
-| `make run-embeddings` | Extract cached frozen embeddings + Logistic Regression across both regimes & tasks |
+| `make run-tfidf` | Train and evaluate TF-IDF + Logistic Regression across all regimes & tasks |
+| `make run-embeddings` | Extract cached frozen embeddings + Logistic Regression across all regimes & tasks |
 | `make run-llm-dry` | Dry-run LLM judge prompt validation and cost/call estimation (0 API calls) |
 | `make run-llm` | Run resumable LLM-as-a-Judge inference (supports `JUDGE_BACKEND=`, `JUDGE_MODEL=`, `LIMIT=`, `CONCURRENCY=`) |
 | `make run-gpu` | Run the full pipeline locally on GPU (`local` embeddings + `local_vllm`, no `HF_TOKEN` needed) |

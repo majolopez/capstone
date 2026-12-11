@@ -156,7 +156,7 @@ def test_lofo_tutor_family_strict_exclusion(
     prepared_df: pd.DataFrame,
     prepared_splits: dict,
 ) -> None:
-    lofo_folds = prepared_splits["lofo_tutor_families"]
+    lofo_folds = prepared_splits["lofo_with_conversation_overlap"]
     expected_families = sorted(tmp_config.tutor_family_map.values())
     expected_unique_families = sorted(set(expected_families))
     assert len(lofo_folds) == len(expected_unique_families) == 6
@@ -194,13 +194,60 @@ def test_lofo_tutor_family_strict_exclusion(
     assert set(all_test_rows) == set(prepared_df["row_id"])
 
 
+def test_lofo_strict_has_no_conversation_or_family_overlap_and_covers_rows_once(
+    tmp_config: ExperimentConfig,
+    prepared_df: pd.DataFrame,
+    prepared_splits: dict,
+) -> None:
+    unseen_folds = prepared_splits["unseen_conversations"]
+    strict_folds = prepared_splits["lofo_strict"]
+    families = sorted(prepared_df["tutor_family"].unique())
+    assert len(strict_folds) == len(families) * len(unseen_folds)
+
+    indexed = prepared_df.set_index("row_id", drop=False)
+    all_test_rows: list[str] = []
+    expected_ids = [
+        f"lofo_strict_{family}_conv{k}" for family in families for k in range(len(unseen_folds))
+    ]
+    assert [f["fold_id"] for f in strict_folds] == expected_ids
+
+    for fold in strict_folds:
+        train = indexed.loc[fold["train_row_ids"]]
+        test = indexed.loc[fold["test_row_ids"]]
+
+        assert set(train.conversation_id) & set(test.conversation_id) == set()
+        assert set(train.tutor_family) & set(test.tutor_family) == set()
+        assert set(test.tutor_family) == {fold["held_out_family"]}
+
+        # Conversation assignment is inherited from the matching unseen_conversations fold
+        conv_fold_idx = int(fold["fold_id"].rsplit("_conv", 1)[1])
+        unseen = unseen_folds[conv_fold_idx]
+        assert fold["conv_fold_id"] == unseen["fold_id"]
+        assert set(test.conversation_id) == set(unseen["test_conversations"])
+        assert set(train.conversation_id) <= set(unseen["train_conversations"])
+
+        all_test_rows.extend(fold["test_row_ids"])
+
+    assert len(all_test_rows) == len(prepared_df)
+    assert len(set(all_test_rows)) == len(all_test_rows)
+    assert set(all_test_rows) == set(prepared_df["row_id"])
+
+    # lofo_strict trains on strictly fewer rows than the overlap regime for every family
+    overlap_train = {
+        f["held_out_family"]: len(f["train_row_ids"])
+        for f in prepared_splits["lofo_with_conversation_overlap"]
+    }
+    for fold in strict_folds:
+        assert len(fold["train_row_ids"]) < overlap_train[fold["held_out_family"]]
+
+
 def test_inner_cv_indices_grouped_and_isolated(
     prepared_df: pd.DataFrame,
     prepared_splits: dict,
 ) -> None:
     # Check inner CV inside a LOFO training fold: zero held-out family & zero conv leakage
     lofo_meta = next(
-        f for f in prepared_splits["lofo_tutor_families"] if f["held_out_family"] == "meta"
+        f for f in prepared_splits["lofo_with_conversation_overlap"] if f["held_out_family"] == "meta"
     )
     train_df = prepared_df[prepared_df["row_id"].isin(lofo_meta["train_row_ids"])].reset_index(
         drop=True
@@ -245,14 +292,14 @@ def test_prediction_schema_helpers_and_validation(
     with pytest.raises(ValueError, match="Unsupported input_mode"):
         get_text_column("invalid_mode")
 
-    out_path = prediction_path(tmp_path, "tfidf", "lofo_tutor_families", "revealing_answer")
-    assert out_path == tmp_path / "tfidf_lofo_tutor_families_revealing_answer.parquet"
+    out_path = prediction_path(tmp_path, "tfidf", "lofo_with_conversation_overlap", "revealing_answer")
+    assert out_path == tmp_path / "tfidf_lofo_with_conversation_overlap_revealing_answer.parquet"
 
     sample = prepared_df.head(10).copy()
     pred_df = pd.DataFrame(
         {
             "method": "tfidf",
-            "regime": "lofo_tutor_families",
+            "regime": "lofo_with_conversation_overlap",
             "task": "revealing_answer",
             "fold_id": "lofo_openai",
             "row_id": sample["row_id"],

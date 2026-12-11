@@ -16,7 +16,7 @@ from majo.config import ExperimentConfig
 from majo.data.splits import iter_inner_cv_indices
 from majo.methods import embeddings as emb_mod
 from majo.methods import tfidf as tfidf_mod
-from majo.methods.base import TASK_LABELS, prediction_path, validate_predictions
+from majo.methods.base import REGIMES, TASK_LABELS, prediction_path, validate_predictions
 from majo.methods.embeddings import (
     extract_embeddings,
     fit_predict_embeddings_fold,
@@ -111,8 +111,8 @@ def test_tfidf_end_to_end_both_regimes_and_tasks(
         },
     )
 
-    assert len(results) == 4
-    for regime in ("unseen_conversations", "lofo_tutor_families"):
+    assert len(results) == 6
+    for regime in REGIMES:
         for task in ("revealing_answer", "providing_guidance"):
             out_path = prediction_path(tmp_config.paths.predictions_dir, "tfidf", regime, task)
             assert out_path.exists()
@@ -138,8 +138,31 @@ def test_tfidf_end_to_end_both_regimes_and_tasks(
     assert summary_path.exists()
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     assert summary["method"] == "tfidf"
-    # (5 unseen_conversations + 6 lofo_tutor_families) * 2 tasks = 22 fold summaries
-    assert len(summary["folds"]) == 22
+    # (5 unseen + 6 overlap + 30 strict outer splits) * 2 tasks = 82 fold summaries
+    assert len(summary["folds"]) == (5 + 6 + 6 * 5) * 2
+
+    strict_folds = [f for f in summary["folds"] if f["regime"] == "lofo_strict"]
+    assert len(strict_folds) == 6 * 5 * 2
+    for fold_summary in strict_folds:
+        assert fold_summary["fold_id"].startswith("lofo_strict_")
+        assert fold_summary["held_out_family"] in fold_summary["fold_id"]
+        assert fold_summary["n_train"] > 0 and fold_summary["n_test"] > 0
+        assert fold_summary["n_train"] + fold_summary["n_test"] < len(prepared_df)
+        assert fold_summary["n_train_conversations"] + fold_summary["n_test_conversations"] <= (
+            prepared_df["conversation_id"].nunique()
+        )
+    strict_test_total = sum(
+        f["n_test"] for f in strict_folds if f["task"] == "revealing_answer"
+    )
+    assert strict_test_total == len(prepared_df)
+
+    strict_pred = pd.read_parquet(
+        prediction_path(
+            tmp_config.paths.predictions_dir, "tfidf", "lofo_strict", "revealing_answer"
+        )
+    )
+    assert strict_pred["row_id"].is_unique
+    assert strict_pred["fold_id"].str.startswith("lofo_strict_").all()
 
 
 def test_tfidf_response_only_input_mode(
@@ -167,7 +190,7 @@ def test_tfidf_lofo_zero_vocabulary_and_inner_cv_leakage(
 ) -> None:
     # Target held-out family 'meta' (contains both Llama318B and Llama31405B)
     lofo_meta = next(
-        f for f in prepared_splits["lofo_tutor_families"] if f["held_out_family"] == "meta"
+        f for f in prepared_splits["lofo_with_conversation_overlap"] if f["held_out_family"] == "meta"
     )
     sentinel_token = "xyzzyheldoutmetasentinel999"
 
@@ -199,7 +222,7 @@ def test_tfidf_lofo_zero_vocabulary_and_inner_cv_leakage(
     _, _, pipe_base = fit_predict_tfidf_fold(
         train_base,
         test_base,
-        regime="lofo_tutor_families",
+        regime="lofo_with_conversation_overlap",
         task="revealing_answer",
         fold_id="lofo_meta",
         input_mode="with_context",
@@ -211,7 +234,7 @@ def test_tfidf_lofo_zero_vocabulary_and_inner_cv_leakage(
     _, _, pipe_mod = fit_predict_tfidf_fold(
         train_mod,
         test_mod,
-        regime="lofo_tutor_families",
+        regime="lofo_with_conversation_overlap",
         task="revealing_answer",
         fold_id="lofo_meta",
         input_mode="with_context",
@@ -232,7 +255,7 @@ def test_tfidf_rejects_leaked_lofo_fold(
     prepared_splits: dict[str, Any],
 ) -> None:
     lofo_meta = next(
-        f for f in prepared_splits["lofo_tutor_families"] if f["held_out_family"] == "meta"
+        f for f in prepared_splits["lofo_with_conversation_overlap"] if f["held_out_family"] == "meta"
     )
     train_df = prepared_df[prepared_df["row_id"].isin(lofo_meta["train_row_ids"])].copy()
     test_df = prepared_df[prepared_df["row_id"].isin(lofo_meta["test_row_ids"])].copy()
@@ -246,12 +269,78 @@ def test_tfidf_rejects_leaked_lofo_fold(
         fit_predict_tfidf_fold(
             corrupted_train,
             test_df,
-            regime="lofo_tutor_families",
+            regime="lofo_with_conversation_overlap",
             task="revealing_answer",
             fold_id="lofo_meta",
             input_mode="with_context",
             n_inner_folds=3,
             held_out_family="meta",
+        )
+
+
+def test_tfidf_lofo_strict_inner_cv_sees_only_outer_train_rows(
+    prepared_df: pd.DataFrame,
+    prepared_splits: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    fold = prepared_splits["lofo_strict"][0]
+    train_df = prepared_df[prepared_df["row_id"].isin(fold["train_row_ids"])].copy()
+    test_df = prepared_df[prepared_df["row_id"].isin(fold["test_row_ids"])].copy()
+
+    seen_rows: set[str] = set()
+    seen_families: set[str] = set()
+    seen_convs: set[str] = set()
+
+    def spy_inner_cv(inner_df: pd.DataFrame, target_col: str, n_splits: int = 5, seed: int = 42):
+        seen_rows.update(inner_df["row_id"])
+        seen_families.update(inner_df["tutor_family"])
+        seen_convs.update(inner_df["conversation_id"])
+        return iter_inner_cv_indices(inner_df, target_col=target_col, n_splits=n_splits, seed=seed)
+
+    monkeypatch.setattr(tfidf_mod, "iter_inner_cv_indices", spy_inner_cv)
+    fit_predict_tfidf_fold(
+        train_df,
+        test_df,
+        regime="lofo_strict",
+        task="revealing_answer",
+        fold_id=fold["fold_id"],
+        input_mode="with_context",
+        n_inner_folds=3,
+        held_out_family=fold["held_out_family"],
+        param_grid={"ngram_range": [(1, 1)], "min_df": [1], "C": [1.0], "class_weight": [None]},
+    )
+
+    assert seen_rows <= set(fold["train_row_ids"])
+    assert fold["held_out_family"] not in seen_families
+    assert seen_convs.isdisjoint(fold["test_conversations"])
+
+
+def test_tfidf_rejects_conversation_leak_in_lofo_strict(
+    prepared_df: pd.DataFrame,
+    prepared_splits: dict[str, Any],
+) -> None:
+    fold = prepared_splits["lofo_strict"][0]
+    train_df = prepared_df[prepared_df["row_id"].isin(fold["train_row_ids"])].copy()
+    test_df = prepared_df[prepared_df["row_id"].isin(fold["test_row_ids"])].copy()
+
+    # Add a train row from another family that shares a test conversation
+    shared_conv = test_df["conversation_id"].iloc[0]
+    other_family = prepared_df[
+        (prepared_df["conversation_id"] == shared_conv)
+        & (prepared_df["tutor_family"] != fold["held_out_family"])
+    ].iloc[[0]]
+    corrupted_train = pd.concat([train_df, other_family], ignore_index=True)
+
+    with pytest.raises(ValueError, match="Conversation leakage"):
+        fit_predict_tfidf_fold(
+            corrupted_train,
+            test_df,
+            regime="lofo_strict",
+            task="revealing_answer",
+            fold_id=fold["fold_id"],
+            input_mode="with_context",
+            n_inner_folds=3,
+            held_out_family=fold["held_out_family"],
         )
 
 
@@ -295,9 +384,9 @@ def test_embeddings_batching_retries_and_disk_cache(
     cache_path = tmp_config.paths.cache_dir / "embeddings" / f"{model_slug}_with_context.npz"
     assert cache_path.exists()
 
-    # Validate all 4 output prediction files and probabilities
-    assert len(results_first) == 4
-    for regime in ("unseen_conversations", "lofo_tutor_families"):
+    # Validate all 6 output prediction files and probabilities
+    assert len(results_first) == 6
+    for regime in REGIMES:
         for task in ("revealing_answer", "providing_guidance"):
             out_path = prediction_path(tmp_config.paths.predictions_dir, "embeddings", regime, task)
             assert out_path.exists()
@@ -318,7 +407,7 @@ def test_embeddings_batching_retries_and_disk_cache(
     summary = json.loads(summary_path.read_text(encoding="utf-8"))
     assert summary["embedding_extraction"]["n_computed"] == n_unique_texts
     assert summary["embedding_extraction"]["n_cache_hits"] == 0
-    assert len(summary["folds"]) == 22
+    assert len(summary["folds"]) == (5 + 6 + 6 * 5) * 2
 
     # Second run MUST hit disk cache with 0 API calls and produce identical predictions
     second_client = MockHFEmbeddingClient(dim=16)
@@ -401,7 +490,7 @@ def test_embeddings_lofo_isolation_scaler_and_inner_cv(
     )
 
     lofo_meta = next(
-        f for f in prepared_splits["lofo_tutor_families"] if f["held_out_family"] == "meta"
+        f for f in prepared_splits["lofo_with_conversation_overlap"] if f["held_out_family"] == "meta"
     )
     row_to_idx = {rid: idx for idx, rid in enumerate(prepared_df["row_id"])}
     train_idx = [row_to_idx[r] for r in lofo_meta["train_row_ids"]]
@@ -428,7 +517,7 @@ def test_embeddings_lofo_isolation_scaler_and_inner_cv(
         test_df,
         X_train,
         X_test_clean,
-        regime="lofo_tutor_families",
+        regime="lofo_with_conversation_overlap",
         task="providing_guidance",
         fold_id="lofo_meta",
         input_mode="with_context",
@@ -442,7 +531,7 @@ def test_embeddings_lofo_isolation_scaler_and_inner_cv(
         test_df,
         X_train,
         X_test_extreme,
-        regime="lofo_tutor_families",
+        regime="lofo_with_conversation_overlap",
         task="providing_guidance",
         fold_id="lofo_meta",
         input_mode="with_context",
@@ -479,12 +568,12 @@ def test_embeddings_limit_option(
         splits=prepared_splits,
         client=mock_client,
         limit=49,  # 7 conversations x 7 tutors
-        regimes=["lofo_tutor_families"],
+        regimes=["lofo_with_conversation_overlap"],
         tasks=["revealing_answer"],
         param_grid={"C": [1.0], "class_weight": [None]},
     )
-    assert ("lofo_tutor_families", "revealing_answer") in results
-    pred_df = results[("lofo_tutor_families", "revealing_answer")]
+    assert ("lofo_with_conversation_overlap", "revealing_answer") in results
+    pred_df = results[("lofo_with_conversation_overlap", "revealing_answer")]
     assert len(pred_df) <= 49
     assert sum(len(batch) for batch, _ in mock_client.calls) <= 49
 
@@ -531,13 +620,13 @@ def test_supervised_cli_parsers() -> None:
             "--input-mode",
             "response_only",
             "--regimes",
-            "lofo_tutor_families",
+            "lofo_with_conversation_overlap",
             "--tasks",
             "revealing_answer",
         ]
     )
     assert tfidf_args.input_mode == "response_only"
-    assert tfidf_args.regimes == ["lofo_tutor_families"]
+    assert tfidf_args.regimes == ["lofo_with_conversation_overlap"]
     assert tfidf_args.tasks == ["revealing_answer"]
 
     emb_args = emb_mod.parse_args(

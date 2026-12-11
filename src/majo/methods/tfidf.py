@@ -24,6 +24,7 @@ from majo.methods.base import (
     REGIMES,
     TASK_LABELS,
     TASKS,
+    check_fold_leakage,
     get_text_column,
     prediction_path,
     save_predictions,
@@ -162,26 +163,13 @@ def fit_predict_tfidf_fold(
     test_df = test_df.reset_index(drop=True)
 
     # Strict leakage guards
-    train_rows = set(train_df["row_id"])
-    test_rows = set(test_df["row_id"])
-    if not train_rows.isdisjoint(test_rows):
-        raise ValueError(f"Row leakage detected in fold {fold_id}")
-
-    if regime == "unseen_conversations":
-        if not set(train_df["conversation_id"]).isdisjoint(set(test_df["conversation_id"])):
-            raise ValueError(f"Conversation leakage detected in fold {fold_id}")
-    elif regime == "lofo_tutor_families":
-        test_families = set(test_df["tutor_family"].unique())
-        train_families = set(train_df["tutor_family"].unique())
-        if not train_families.isdisjoint(test_families):
-            raise ValueError(
-                f"Tutor family leakage detected in LOFO fold {fold_id}: "
-                f"{train_families & test_families}"
-            )
-        if held_out_family is not None and held_out_family in train_families:
-            raise ValueError(
-                f"Held-out family '{held_out_family}' present in training data for {fold_id}"
-            )
+    check_fold_leakage(
+        train_df,
+        test_df,
+        regime=regime,
+        fold_id=fold_id,
+        held_out_family=held_out_family,
+    )
 
     text_col = get_text_column(input_mode)
     X_train = train_df[text_col].fillna("").astype(str).tolist()
@@ -315,6 +303,9 @@ def fit_predict_tfidf_fold(
         "held_out_family": held_out_family,
         "n_train": int(len(train_df)),
         "n_test": int(len(test_df)),
+        "n_train_conversations": n_unique_convs,
+        "n_test_conversations": int(test_df["conversation_id"].nunique()),
+        "n_train_families": int(train_df["tutor_family"].nunique()),
         "n_inner_folds": int(len(inner_splits)),
         "best_params": {
             "ngram_range": list(best_ng),

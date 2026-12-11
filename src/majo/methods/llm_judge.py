@@ -4,8 +4,9 @@ Evaluates AI tutor responses on MRBench across two independent pedagogical
 dimensions (`revealing_answer` and `providing_guidance`) using a versioned
 YAML rubric, robust JSON extraction/validation (including `<think>...</think>`
 stripping and repair retries), a resumable JSONL disk cache, and zero-shot
-projection onto both evaluation regimes (`unseen_conversations` and
-`lofo_tutor_families`).
+projection onto every evaluation regime (`unseen_conversations`,
+`lofo_with_conversation_overlap`, and `lofo_strict`). The judge has no training, so its
+predictions are identical across regimes; only `fold_id` differs.
 
 Supported backends:
 - `hf_inference`: Hugging Face Inference Providers via `huggingface_hub.InferenceClient`.
@@ -1300,6 +1301,95 @@ def _project_predictions_to_regime(
     return pd.DataFrame(output_rows, columns=PREDICTION_COLUMNS)
 
 
+def _reuse_existing_predictions(
+    config: ExperimentConfig,
+    splits: Mapping[str, Any],
+    eval_df: pd.DataFrame,
+    *,
+    model_id: str,
+    prompt_hash: str,
+    input_mode: str,
+) -> dict[str, Any] | None:
+    """Project already-saved judge predictions onto regimes whose parquet files are missing.
+
+    Returns the updated run stats when every missing `(regime, task)` file could be rebuilt from
+    an existing regime without any model call, otherwise None (caller falls back to the cache).
+    """
+    predictions_dir = Path(config.paths.predictions_dir)
+    stats_path = predictions_dir / "llm_judge_run_stats.json"
+    if not stats_path.exists():
+        return None
+    with stats_path.open("r", encoding="utf-8") as fh:
+        stats = json.load(fh)
+    if (
+        stats.get("model") != model_id
+        or stats.get("prompt_hash") != prompt_hash
+        or stats.get("input_mode") != input_mode
+    ):
+        return None
+
+    def _path(regime: str, task: str) -> Path:
+        return prediction_path(predictions_dir, METHOD_NAME, regime, task)
+
+    missing = [
+        (regime, task)
+        for regime in config.regimes
+        for task in config.tasks
+        if not _path(regime, task).exists()
+    ]
+    if not missing:
+        return None
+
+    expected_rows = set(eval_df["row_id"].astype(str))
+    source_regime: str | None = None
+    for regime in config.regimes:
+        paths = [_path(regime, task) for task in config.tasks]
+        if not all(p.exists() for p in paths):
+            continue
+        if all(set(pd.read_parquet(p)["row_id"].astype(str)) == expected_rows for p in paths):
+            source_regime = regime
+            break
+    if source_regime is None:
+        return None
+
+    reused: list[str] = []
+    for regime, task in missing:
+        if regime not in splits:
+            raise KeyError(f"Regime '{regime}' not found in splits.")
+        fold_by_row = {
+            str(rid): str(fold["fold_id"])
+            for fold in splits[regime]
+            for rid in fold["test_row_ids"]
+        }
+        pred_df = pd.read_parquet(_path(source_regime, task)).copy()
+        pred_df["row_id"] = pred_df["row_id"].astype(str)
+        pred_df = pred_df[pred_df["row_id"].isin(fold_by_row)].copy()
+        if set(pred_df["row_id"]) != expected_rows:
+            raise ValueError(f"Splits for regime '{regime}' do not cover all judged rows.")
+        pred_df["regime"] = regime
+        pred_df["fold_id"] = pred_df["row_id"].map(fold_by_row)
+        pred_df = pred_df.sort_values("row_id", kind="mergesort").reset_index(drop=True)
+        validate_predictions(pred_df, task)
+        out_path = _path(regime, task)
+        save_predictions(pred_df, out_path)
+        reused.append(str(out_path))
+
+    logger.info(
+        "Reused zero-shot judge predictions from regime '%s' for %d missing files (no model calls).",
+        source_regime,
+        len(reused),
+    )
+    stats["reused_from_regime"] = source_regime
+    stats["reused_files"] = reused
+    stats["saved_files"] = sorted(set(stats.get("saved_files", [])) | set(reused))
+    stats["newly_evaluated_rows"] = 0
+    stats["api_calls_logical"] = 0
+    with stats_path.open("w", encoding="utf-8") as fh:
+        json.dump(stats, fh, indent=2, ensure_ascii=False)
+    stats["stats_path"] = str(stats_path)
+    return stats
+
+
 def _resolve_backend_and_model(
     config: ExperimentConfig,
     *,
@@ -1437,6 +1527,18 @@ def run_llm_judge(
     if splits is None:
         splits_path = Path(config.paths.data_processed) / "splits.json"
         splits = load_splits(splits_path)
+
+    if limit is None:
+        reused_stats = _reuse_existing_predictions(
+            config,
+            splits,
+            eval_df,
+            model_id=resolved_model,
+            prompt_hash=prompt_hash,
+            input_mode=resolved_input_mode,
+        )
+        if reused_stats is not None:
+            return reused_stats
 
     records_by_row_id: dict[str, dict[str, Any]] = {}
     rows_to_evaluate: list[dict[str, Any]] = []

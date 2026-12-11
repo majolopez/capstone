@@ -14,6 +14,7 @@ from sklearn.model_selection import GroupKFold, StratifiedGroupKFold
 
 from majo.config import ExperimentConfig, load_config
 from majo.data.prepare import load_prepared_dataset
+from majo.methods.base import LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME, UNSEEN_REGIME
 
 logger = logging.getLogger(__name__)
 
@@ -147,6 +148,81 @@ def build_lofo_tutor_family_folds(df: pd.DataFrame) -> list[dict[str, Any]]:
     return folds
 
 
+def build_lofo_strict_folds(
+    df: pd.DataFrame,
+    unseen_folds: list[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    """Build family x conversation outer splits with no shared conversation or tutor family.
+
+    For each held-out family F and each conversation fold k of `unseen_folds`:
+    test = rows of family F in the conversations of fold k;
+    train = rows of every other family in the conversations outside fold k.
+    Test sets across all (F, k) pairs partition the dataset, so every row is predicted once.
+    """
+    families = sorted(df["tutor_family"].astype(str).unique().tolist())
+    if len(families) < 2:
+        raise ValueError(f"Need at least 2 tutor families for LOFO splits, found {families}.")
+
+    row_ids = df["row_id"].astype(str)
+    conv_ids = df["conversation_id"].astype(str)
+    fam_ids = df["tutor_family"].astype(str)
+
+    folds: list[dict[str, Any]] = []
+    seen_test_rows: list[str] = []
+
+    for family in families:
+        is_family = fam_ids == family
+        for conv_fold_idx, conv_fold in enumerate(unseen_folds):
+            test_convs = set(conv_fold["test_conversations"])
+            in_test_convs = conv_ids.isin(test_convs)
+
+            test_slice = df.loc[is_family & in_test_convs]
+            train_slice = df.loc[~is_family & ~in_test_convs]
+            if test_slice.empty or train_slice.empty:
+                raise ValueError(
+                    f"Empty lofo_strict split for family={family!r}, conv_fold={conv_fold_idx}."
+                )
+
+            train_row_ids = sorted(row_ids.loc[train_slice.index].tolist())
+            test_row_ids = sorted(row_ids.loc[test_slice.index].tolist())
+            train_convs = sorted(conv_ids.loc[train_slice.index].unique().tolist())
+            test_split_convs = sorted(conv_ids.loc[test_slice.index].unique().tolist())
+            train_families = sorted(fam_ids.loc[train_slice.index].unique().tolist())
+            test_tutors = sorted(test_slice["tutor_id"].astype(str).unique().tolist())
+
+            assert set(train_convs).isdisjoint(test_split_convs), (
+                f"Conversation leakage in lofo_strict_{family}_conv{conv_fold_idx}!"
+            )
+            assert family not in train_families, (
+                f"Held-out family {family!r} leaked into lofo_strict train_families!"
+            )
+            assert set(train_row_ids).isdisjoint(test_row_ids), (
+                f"Row leakage in lofo_strict_{family}_conv{conv_fold_idx}!"
+            )
+
+            seen_test_rows.extend(test_row_ids)
+            folds.append(
+                {
+                    "fold_id": f"lofo_strict_{family}_conv{conv_fold_idx}",
+                    "held_out_family": family,
+                    "conv_fold_id": str(conv_fold["fold_id"]),
+                    "train_row_ids": train_row_ids,
+                    "test_row_ids": test_row_ids,
+                    "train_families": train_families,
+                    "train_conversations": train_convs,
+                    "test_conversations": test_split_convs,
+                    "test_tutors": test_tutors,
+                }
+            )
+
+    assert len(seen_test_rows) == len(set(seen_test_rows)), (
+        "lofo_strict test sets must not overlap."
+    )
+    assert set(seen_test_rows) == set(row_ids), "lofo_strict folds must partition all row_ids."
+
+    return folds
+
+
 def iter_inner_cv_indices(
     train_df: pd.DataFrame,
     target_col: str,
@@ -221,7 +297,7 @@ def load_splits(path: str | Path) -> dict[str, Any]:
         raise FileNotFoundError(f"Splits file not found: {in_path}")
     with in_path.open("r", encoding="utf-8") as fh:
         splits = json.load(fh)
-    for required_key in ("unseen_conversations", "lofo_tutor_families"):
+    for required_key in (UNSEEN_REGIME, LOFO_OVERLAP_REGIME, LOFO_STRICT_REGIME):
         if required_key not in splits:
             raise ValueError(f"Splits file {in_path} missing required regime {required_key!r}.")
     return splits
@@ -232,7 +308,7 @@ def create_splits(
     df: pd.DataFrame | None = None,
     output_path: str | Path | None = None,
 ) -> dict[str, Any]:
-    """Generate both evaluation regimes and save to `data/processed/splits.json`."""
+    """Generate all evaluation regimes and save to `data/processed/splits.json`."""
     dataset = df if df is not None else load_prepared_dataset(config.processed_dataset_path)
     out_path = Path(output_path) if output_path is not None else config.splits_path
 
@@ -242,6 +318,7 @@ def create_splits(
         seed=config.seed,
     )
     lofo_folds = build_lofo_tutor_family_folds(dataset)
+    strict_folds = build_lofo_strict_folds(dataset, unseen_folds)
 
     splits: dict[str, Any] = {
         "metadata": {
@@ -250,17 +327,20 @@ def create_splits(
             "n_conversations": int(dataset["conversation_id"].nunique()),
             "n_conv_folds": len(unseen_folds),
             "n_lofo_folds": len(lofo_folds),
+            "n_lofo_strict_folds": len(strict_folds),
             "tutor_families": sorted(dataset["tutor_family"].astype(str).unique().tolist()),
         },
-        "unseen_conversations": unseen_folds,
-        "lofo_tutor_families": lofo_folds,
+        UNSEEN_REGIME: unseen_folds,
+        LOFO_OVERLAP_REGIME: lofo_folds,
+        LOFO_STRICT_REGIME: strict_folds,
     }
 
     save_splits(splits, out_path)
     logger.info(
-        "Saved splits (%d conversation folds, %d LOFO folds) -> %s",
+        "Saved splits (%d conversation folds, %d LOFO folds, %d strict LOFO folds) -> %s",
         len(unseen_folds),
         len(lofo_folds),
+        len(strict_folds),
         out_path,
     )
     return splits
@@ -292,8 +372,9 @@ def main() -> None:
     splits = create_splits(config, output_path=args.output_path)
     meta = splits["metadata"]
     print(
-        f"Created splits: {meta['n_conv_folds']} unseen_conversations folds and "
-        f"{meta['n_lofo_folds']} lofo_tutor_families folds across {meta['n_rows']} rows."
+        f"Created splits: {meta['n_conv_folds']} unseen_conversations folds, "
+        f"{meta['n_lofo_folds']} lofo_with_conversation_overlap folds and "
+        f"{meta['n_lofo_strict_folds']} lofo_strict folds across {meta['n_rows']} rows."
     )
 
 

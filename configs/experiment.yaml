@@ -10,7 +10,8 @@ tasks:
 
 regimes:
   - unseen_conversations
-  - lofo_tutor_families
+  - lofo_with_conversation_overlap
+  - lofo_strict
 
 methods:
   - tfidf
